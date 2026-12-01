@@ -2,6 +2,7 @@
 # SM90 (Hopper) forward pass for flash attention, extracted from flash_fwd.py.
 
 import math
+import operator
 from types import SimpleNamespace
 from typing import Callable, Literal, NamedTuple, Optional
 from functools import partial
@@ -5522,7 +5523,10 @@ class FlashAttentionForwardSm90Fp8KV(FlashAttentionForwardSm90):
             self._signal_p(n_block_min)
             # The row sums hold sum(P * 2^max_offset): undo the power of two exactly.
             softmax.row_sum.store(softmax.row_sum.load() * Float32(2.0**-self.max_offset))
-            final_scale = softmax.finalize(final_scale=v_descale, sink_val=sink_val)
+            if const_expr(learnable_sink is None):
+                final_scale = softmax.finalize(final_scale=v_descale)
+            else:
+                final_scale = self._finalize_with_sink(softmax, v_descale, sink_val)
             if is_empty:
                 # O = 0 and no weight in the SplitKV combine.
                 final_scale.fill(0.0)
@@ -5538,6 +5542,48 @@ class FlashAttentionForwardSm90Fp8KV(FlashAttentionForwardSm90):
                 barrier_id=int(NamedBarrierFwdSm90Fp8KV.RowStats),
                 number_of_threads=self.num_handoff_threads,
             )
+
+    @cute.jit
+    def _finalize_with_sink(self, softmax, final_scale, sink_val):
+        """Softmax.finalize with the sink folded in at the common max of the reference row max
+        and the sink logit. The lazy reference max can trail the true row max by up to
+        rescale_threshold, so the sink term relative to it alone can overflow FP32. Rows whose
+        reference max is at least the sink logit get exactly Softmax.finalize's result."""
+        row_sum = softmax.row_sum
+        row_max = softmax.row_max
+        row_sum.store(utils.warp_reduce(row_sum.load(), operator.add, width=4))
+        row_scale = cute.make_fragment_like(row_max, Float32)
+        LOG2_E = math.log2(math.e)
+        LN2 = math.log(2.0)
+        for r in cutlass.range(cute.size(row_sum), unroll_full=True):
+            sink_val_cur = sink_val if not isinstance(sink_val, cute.Tensor) else sink_val[r]
+            row_max_scaled = row_max[r] * softmax.scale_log2
+            if row_max[r] == -Float32.inf:
+                row_max_scaled = sink_val_cur * LOG2_E
+            sink_log2 = sink_val_cur * LOG2_E - row_max_scaled
+            # O and the row sum are relative to 2^row_max_scaled; when the sink is larger,
+            # move both to 2^(sink * log2(e)) so that the sink term is 1.
+            o_scale = Float32(1.0)
+            if sink_log2 > Float32(0.0):
+                o_scale = cute.math.exp2(-sink_log2, fastmath=True)
+                row_sum[r] = row_sum[r] * o_scale + Float32(1.0)
+                row_max_scaled = row_max_scaled + sink_log2
+            else:
+                row_sum[r] += cute.math.exp2(sink_log2, fastmath=True)
+            # if row_sum is zero or nan, set acc_O_mn_row to 1.0
+            acc_O_mn_row_is_zero_or_nan = row_sum[r] == 0.0 or row_sum[r] != row_sum[r]
+            row_scale[r] = (
+                (cute.arch.rcp_approx(row_sum[r] if not acc_O_mn_row_is_zero_or_nan else 1.0))
+                * final_scale
+                * o_scale
+            )
+            row_sum_cur = row_sum[r]
+            row_sum[r] = (
+                (row_max_scaled + cute.math.log2(row_sum_cur, fastmath=True)) * LN2
+                if not acc_O_mn_row_is_zero_or_nan
+                else -Float32.inf
+            )
+        return row_scale
 
     @cute.jit
     def _load_sink(self, learnable_sink, tScS, m_block, head_idx, split_idx):

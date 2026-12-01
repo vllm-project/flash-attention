@@ -1685,11 +1685,17 @@ class FlashAttentionForwardSm90(FlashAttentionForwardBase):
                         if const_expr(self.use_tma_KV)
                         else cutlass.max(n_block_max - 1, 0)
                     )
-                    page_idx = (
-                        mPageTable[batch_idx, n_block]
-                        if const_expr(mPageTable is not None and self.use_tma_KV)
-                        else None
-                    )
+                    # An empty range (an empty SplitKV partition, or a tile with no
+                    # visible key) still issues one K and one V load, at blocks
+                    # n_block_max - 1 and n_block_min, which can lie outside the page
+                    # table. As in load_fp8, read physical page 0 instead: the
+                    # consumer masks or discards that block.
+                    is_empty_range = n_block_min >= n_block_max
+                    page_idx = None
+                    if const_expr(mPageTable is not None and self.use_tma_KV):
+                        page_idx = Int32(0)
+                        if not is_empty_range:
+                            page_idx = mPageTable[batch_idx, n_block]
 
                     # First iteration: load K on pipeline_k, Q on pipeline_q
                     if is_kv_load_warp:
@@ -1769,11 +1775,11 @@ class FlashAttentionForwardSm90(FlashAttentionForwardBase):
                                     page_idx=page_idx_prev,
                                 )
                             n_block = n_block_min
-                            page_idx = (
-                                mPageTable[batch_idx, n_block]
-                                if const_expr(mPageTable is not None)
-                                else None
-                            )
+                            page_idx = None
+                            if const_expr(mPageTable is not None):
+                                page_idx = Int32(0)
+                                if not is_empty_range:
+                                    page_idx = mPageTable[batch_idx, n_block]
                             pipeline_v.producer_acquire(kv_producer_state)
                             load_V(
                                 block=n_block, producer_state=kv_producer_state, page_idx=page_idx
@@ -2169,7 +2175,8 @@ class FlashAttentionForwardSm90(FlashAttentionForwardBase):
         if const_expr(not self.use_tma_KV):
             paged_kv_manager.load_page_table(n_block)
         elif const_expr(mPageTable is not None):
-            page_idx = mPageTable[batch_idx, n_block]
+            # n_block is -1 for a tile with no visible key: stay inside the table.
+            page_idx = mPageTable[batch_idx, cutlass.max(n_block, 0)]
         if is_kv_load_warp:
             issue_kv(n_block, kv_producer_state, page_idx)
         if const_expr(not self.use_tma_KV):
@@ -2243,7 +2250,8 @@ class FlashAttentionForwardSm90(FlashAttentionForwardBase):
                 load_Q(tma_bar_ptr=pipeline_q.sync_object_full.get_barrier(0))
             page_idx = None
             if const_expr(mPageTable is not None):
-                page_idx = mPageTable[batch_idx, n_block]
+                # n_block is -1 for a tile with no visible key: stay inside the table.
+                page_idx = mPageTable[batch_idx, cutlass.max(n_block, 0)]
             if const_expr(load_Q_cpasync is not None):
                 load_Q_cpasync()
             issue_kv(n_block, kv_producer_state, page_idx)
@@ -2995,18 +3003,27 @@ class FlashAttentionForwardSm90(FlashAttentionForwardBase):
                         else:
                             sink_val.fill(-Float32.inf)
 
+            # An empty partition may have consumed a dummy or out-of-range K/V
+            # block: drop its softmax state, so that only the learnable sink (kept
+            # by split 0, see sink_val above) is left in the LSE.
+            if is_empty_split:
+                softmax_tile.reset()
+
             # normalize acc_O by row_sum and calculate the lse
             row_scale = softmax_tile.finalize(final_scale=v_descale_tile, sink_val=sink_val)
             softmax_tile.rescale_O(acc_O, row_scale)
 
             # Make an empty partition contribute zero weight to SplitKV combine.
-            # This also defines an all-empty sequence as a zero output.
+            # This also defines an all-empty sequence as a zero output. With a
+            # learnable sink, split 0 keeps LSE == sink: the sink is the only
+            # softmax entry of those rows.
             if is_empty_split:
                 acc_O.fill(Float32(0.0))
-                # A non-split launch keeps the learnable sink's LSE, as before;
-                # FP8 consumed a dummy K/V block, so its LSE is not meaningful.
-                if const_expr(self.is_split_kv or self.fp8_kv_dequant):
+                if const_expr(learnable_sink is None):
                     softmax_tile.row_sum.fill(-Float32.inf)
+                elif const_expr(self.is_split_kv):
+                    if split_idx > 0:
+                        softmax_tile.row_sum.fill(-Float32.inf)
 
             # ///////////////////////////////////////////////////////////////////////////////
             # Epilogue

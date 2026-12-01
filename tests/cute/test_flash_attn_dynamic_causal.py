@@ -86,22 +86,29 @@ def _ref_window(q, k, v, scale, window_left, window_right):
     return torch.matmul(p, vf).transpose(0, 1).to(DT)
 
 
-def _run_fa(q, k, v, scale, sk, psc, num_splits, causal, window_size=(None, None)):
-    """Single-sequence paged forward through the low-level cute entrypoint."""
+def _run_fa(
+    q, k, v, scale, sk, psc, num_splits, causal, window_size=(None, None),
+    page=PAGE, with_lse=False, **kwargs,
+):
+    """Single-sequence paged forward through the low-level cute entrypoint.
+
+    kwargs go to _flash_attn_fwd (learnable_sink, tile_mn, intra_wg_overlap).
+    with_lse also returns the LSE as (seqlen_q, num_heads).
+    """
     sq, hq, d = q.shape
     hkv = k.shape[1]
-    num_blocks = (sk + PAGE - 1) // PAGE
+    num_blocks = (sk + page - 1) // page
     # block 0 left unused so block_table indices start at 1 (mirrors vLLM layout)
-    kc = torch.zeros(num_blocks + 1, PAGE, hkv, d, device=DEV, dtype=DT)
-    vc = torch.zeros(num_blocks + 1, PAGE, hkv, d, device=DEV, dtype=DT)
+    kc = torch.zeros(num_blocks + 1, page, hkv, d, device=DEV, dtype=DT)
+    vc = torch.zeros(num_blocks + 1, page, hkv, d, device=DEV, dtype=DT)
     for t in range(sk):
-        kc[1 + t // PAGE, t % PAGE] = k[t]
-        vc[1 + t // PAGE, t % PAGE] = v[t]
+        kc[1 + t // page, t % page] = k[t]
+        vc[1 + t // page, t % page] = v[t]
     cu_q = torch.tensor([0, sq], device=DEV, dtype=torch.int32)
     seqused_k = torch.tensor([sk], device=DEV, dtype=torch.int32)
     block_table = torch.arange(1, 1 + num_blocks, device=DEV, dtype=torch.int32).reshape(1, -1)
     dynamic_causal = torch.tensor([psc], device=DEV, dtype=torch.int32)
-    out, *_ = _flash_attn_fwd(
+    out, lse, *_ = _flash_attn_fwd(
         q, kc, vc,
         cu_seqlens_q=cu_q,
         seqused_k=seqused_k,
@@ -115,8 +122,11 @@ def _run_fa(q, k, v, scale, sk, psc, num_splits, causal, window_size=(None, None
         dynamic_causal=dynamic_causal,
         num_splits=num_splits,
         return_lse=True,
+        **kwargs,
     )
-    return out.reshape(sq, hq, d)
+    out = out.reshape(sq, hq, d)
+    # With cu_seqlens_q the LSE comes back as (num_heads, total_q).
+    return (out, lse.reshape(hq, sq).transpose(0, 1)) if with_lse else out
 
 
 def _rel_err(out, ref):
@@ -189,3 +199,71 @@ def test_dynamic_causal_local_window(seqlen_q, seqlen_k, num_splits, head_dim, w
     ref = _ref_window(q, k, v, scale, window, 0 if psc else window)
     err = _rel_err(out, ref)
     assert err < 2e-2, f"local window={window} psc={psc} rel_err={err:.3e}"
+
+
+# Narrowing a local kernel's K/V range per sequence can leave a SplitKV partition
+# empty. Here (one query at the end of 512 keys, window 1, two splits) the blocks
+# are [3, 4) and [4, 4): the empty split's V load at block n_block_min == 4 must
+# not index the four-entry page table. A plain run may not fault on the one-entry
+# overread; run this test under Compute Sanitizer (memcheck) to check the lookup.
+@pytest.mark.parametrize("psc", [0, 1])
+@pytest.mark.parametrize("num_splits", [1, 2, 4])
+def test_dynamic_causal_local_empty_split_paged_tma(psc, num_splits):
+    seqlen_q, seqlen_k, head_dim, window = 1, 512, 128, 1
+    torch.manual_seed(0)
+    q = torch.randn(seqlen_q, 4, head_dim, device=DEV, dtype=DT)
+    k = torch.randn(seqlen_k, 4, head_dim, device=DEV, dtype=DT)
+    v = torch.randn(seqlen_k, 4, head_dim, device=DEV, dtype=DT)
+    scale = head_dim ** -0.5
+
+    # page == tile_n selects the paged TMA K/V producer.
+    out = _run_fa(
+        q, k, v, scale, seqlen_k, psc=psc, num_splits=num_splits, causal=False,
+        window_size=(window, window), page=128, tile_mn=(128, 128), intra_wg_overlap=True,
+    )
+    torch.cuda.synchronize()
+    ref = _ref_window(q, k, v, scale, window, 0 if psc else window)
+    err = _rel_err(out, ref)
+    assert err < 2e-2, f"empty split, psc={psc} num_splits={num_splits} rel_err={err:.3e}"
+
+
+# More queries than keys: the first query tile of a causal sequence sees no key,
+# so every split of it is empty and the learnable sink is its only softmax entry.
+# Those rows must return a zero output and LSE == sink for any split count (the
+# empty-split epilogue used to overwrite split 0's LSE with -inf). page == 128
+# also takes the paged TMA producer through block n_block_max - 1 == -1.
+@pytest.mark.parametrize("num_splits", [1, 2])
+@pytest.mark.parametrize("page", [PAGE, 128])
+def test_dynamic_causal_local_empty_tile_keeps_sink_lse(num_splits, page):
+    seqlen_q, seqlen_k, head_dim, window, heads = 256, 128, 128, 128, 4
+    torch.manual_seed(0)
+    q = torch.randn(seqlen_q, heads, head_dim, device=DEV, dtype=DT)
+    k = torch.randn(seqlen_k, heads, head_dim, device=DEV, dtype=DT)
+    v = torch.randn(seqlen_k, heads, head_dim, device=DEV, dtype=DT)
+    sink = torch.randn(heads, device=DEV, dtype=torch.float32)
+    scale = head_dim ** -0.5
+
+    out, lse = _run_fa(
+        q, k, v, scale, seqlen_k, psc=1, num_splits=num_splits, causal=False,
+        window_size=(window, window), page=page, with_lse=True,
+        learnable_sink=sink, tile_mn=(128, 128),
+    )
+    torch.cuda.synchronize()
+
+    # Reference: causal sliding window with the sink as one more softmax entry.
+    s = torch.einsum("qhd,khd->qhk", q.float(), k.float()) * scale
+    qi = torch.arange(seqlen_q, device=DEV).view(-1, 1, 1) + (seqlen_k - seqlen_q)
+    ki = torch.arange(seqlen_k, device=DEV).view(1, 1, -1)
+    s = s.masked_fill((ki > qi) | (ki < qi - window), float("-inf"))
+    s = torch.cat([s, sink.view(1, heads, 1).expand(seqlen_q, heads, 1)], dim=-1)
+    ref_lse = s.logsumexp(-1)
+    ref = torch.einsum("qhk,khd->qhd", s.softmax(-1)[..., :-1], v.float())
+
+    empty = seqlen_q - seqlen_k  # rows [0, empty) see no key
+    assert torch.equal(out[:empty], torch.zeros_like(out[:empty])), "empty rows must be zero"
+    lse_err = (lse[:empty] - sink).abs().max().item()
+    assert lse_err < 1e-3, f"empty rows: |LSE - sink| = {lse_err:.3e} (num_splits={num_splits})"
+    err = _rel_err(out[empty:], ref[empty:])
+    assert err < 2e-2, f"rows with keys rel_err={err:.3e}"
+    lse_err = (lse[empty:] - ref_lse[empty:]).abs().max().item()
+    assert lse_err < 2e-2, f"rows with keys: LSE err {lse_err:.3e}"

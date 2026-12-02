@@ -1322,7 +1322,11 @@ def _flash_attn_fwd(
         and gather_kv_indices is None
         and scheduler_metadata is None
     )
-    sm90_hd512_kv_split = sm90_hd512 and page_size in [None, config.tile_n]
+    # Paged K/V takes the TMA path when every tile lies inside one page.
+    sm90_hd512_kv_split = sm90_hd512 and (page_size is None or page_size % config.tile_n == 0)
+    sm90_kv_tiles_per_page = (
+        page_size // config.tile_n if sm90_hd512_kv_split and page_size is not None else 1
+    )
     sm90_kv_cluster_m = 1
     if (
         sm90_hd512_kv_split
@@ -1569,6 +1573,7 @@ def _flash_attn_fwd(
         arch,
         paged_kv_tma,
         native_fp8_tma_box_n,  # native FP8 paged KV as page-sized TMA boxes
+        sm90_kv_tiles_per_page,
         q_subtile_factor,
         kv_subtile_factor,
         num_splits_dynamic is not None,
@@ -1791,7 +1796,9 @@ def _flash_attn_fwd(
                 has_aux_tensors=aux_tensors is not None,
                 q_subtile_factor=q_subtile_factor,
                 paged_kv_non_tma=(
-                    page_size not in [None, config.tile_n] and native_fp8_tma_box_n is None
+                    page_size not in [None, config.tile_n]
+                    and native_fp8_tma_box_n is None
+                    and not sm90_hd512_kv_split
                 ),
                 registers=config.registers,
                 # SplitKV: forward writes FP32 partials, combine does the fold.
@@ -1810,6 +1817,7 @@ def _flash_attn_fwd(
                 kv_split_hdim=sm90_hd512_kv_split,
                 k_chunks=SM90_HD512_K_CHUNKS,
                 split_kv_producer=sm90_hd512_split_kv_producer,
+                kv_tiles_per_page=sm90_kv_tiles_per_page,
             )
         elif arch // 10 in [10, 11]:
             if output_quant_key is not None:

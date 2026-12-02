@@ -74,6 +74,7 @@ class FlashAttentionForwardSm90(FlashAttentionForwardBase):
         kv_split_hdim: bool = False,
         k_chunks: int = 4,
         split_kv_producer: bool = False,
+        kv_tiles_per_page: int = 1,
         **kwargs,
     ):
         super().__init__(*args, **kwargs)
@@ -180,6 +181,10 @@ class FlashAttentionForwardSm90(FlashAttentionForwardBase):
         # release.
         self.split_kv_producer = split_kv_producer
         assert not split_kv_producer or kv_split_hdim
+        # Paged K/V with page_size = kv_tiles_per_page * tile_n: each tile is one tile_n-row TMA box
+        # inside its page (kv_split_hdim loads only).
+        self.kv_tiles_per_page = kv_tiles_per_page
+        assert kv_tiles_per_page == 1 or (kv_split_hdim and self.tma_box_n is None)
         # sP, the P pipeline and the K / V chunk state follow the K / V pipeline phase.
         assert not (single_qk_wg or kv_split_hdim) or self.num_stages == 1, (
             "single_qk_wg and kv_split_hdim need num_stages == 1"
@@ -1977,7 +1982,7 @@ class FlashAttentionForwardSm90(FlashAttentionForwardBase):
                     if const_expr(mPageTable is not None and self.use_tma_KV):
                         page_idx = Int32(0)
                         if not is_empty_range:
-                            page_idx = mPageTable[batch_idx, n_block]
+                            page_idx = self._kv_page(mPageTable, batch_idx, n_block)
 
                     # First iteration: load K on pipeline_k, Q on pipeline_q
                     if is_kv_load_warp:
@@ -2020,7 +2025,7 @@ class FlashAttentionForwardSm90(FlashAttentionForwardBase):
                             for i in cutlass.range(n_block_max - 1 - n_block_min, unroll=1):
                                 n_block = n_block_max - 1 - i - 1
                                 page_idx = (
-                                    mPageTable[batch_idx, n_block]
+                                    self._kv_page(mPageTable, batch_idx, n_block)
                                     if const_expr(mPageTable is not None and self.use_tma_KV)
                                     else None
                                 )
@@ -2044,12 +2049,12 @@ class FlashAttentionForwardSm90(FlashAttentionForwardBase):
                                 n_block_prev = n_block_max - i - 1
                                 n_block = n_block_prev - 1
                                 page_idx = (
-                                    mPageTable[batch_idx, n_block]
+                                    self._kv_page(mPageTable, batch_idx, n_block)
                                     if const_expr(mPageTable is not None)
                                     else None
                                 )
                                 page_idx_prev = (
-                                    mPageTable[batch_idx, n_block_prev]
+                                    self._kv_page(mPageTable, batch_idx, n_block_prev)
                                     if const_expr(mPageTable is not None)
                                     else None
                                 )
@@ -2088,7 +2093,7 @@ class FlashAttentionForwardSm90(FlashAttentionForwardBase):
                             if const_expr(mPageTable is not None):
                                 page_idx = Int32(0)
                                 if not is_empty_range:
-                                    page_idx = mPageTable[batch_idx, n_block]
+                                    page_idx = self._kv_page(mPageTable, batch_idx, n_block)
                             if const_expr(self.split_kv_producer):
                                 if warp_idx_in_wg == 1:
                                     load_V(
@@ -4438,11 +4443,19 @@ class FlashAttentionForwardSm90(FlashAttentionForwardBase):
         """One TMA copy per hdim chunk of K or V. sK is the per-chunk view."""
         copies = []
         for h in range(num_chunks):
-            gK_h = cute.local_tile(
-                mK_cur,
-                (self.tile_n, hdim // num_chunks),
-                (0, h, None) if paged else (None, h),
-            )
+            if const_expr(paged and self.kv_tiles_per_page > 1):
+                # (tile_n, chunk, (tile in page, page))
+                gK_h = cute.group_modes(
+                    cute.local_tile(mK_cur, (self.tile_n, hdim // num_chunks), (None, h, None)),
+                    2,
+                    4,
+                )
+            else:
+                gK_h = cute.local_tile(
+                    mK_cur,
+                    (self.tile_n, hdim // num_chunks),
+                    (0, h, None) if paged else (None, h),
+                )
             if const_expr(self.kv_cluster_m == 1):
                 copy_h, _, _ = copy_utils.tma_get_copy_fn(
                     tma_atom_K, 0, cute.make_layout(1), gK_h, sK, **copy_kwargs
@@ -4477,9 +4490,17 @@ class FlashAttentionForwardSm90(FlashAttentionForwardBase):
             return kv_state
         return self._kv_chunk_state(kv_state, chunk, num_chunks=2)
 
+    def _kv_page(self, mPageTable, batch_idx, n_block):
+        """Page of K/V tile n_block."""
+        if const_expr(self.kv_tiles_per_page == 1):
+            return mPageTable[batch_idx, n_block]
+        return mPageTable[batch_idx, n_block // self.kv_tiles_per_page]
+
     def _load_kv_chunks(self, tma_load_chunks, pipeline_k, block, producer_state, page_idx=None):
         """TMA each hdim chunk of K or V for tile `block` into its pipeline stage."""
         src_idx = block if const_expr(page_idx is None) else page_idx
+        if const_expr(page_idx is not None and self.kv_tiles_per_page > 1):
+            src_idx = (block % self.kv_tiles_per_page, page_idx)
         num_chunks = len(tma_load_chunks)
         for h in range(num_chunks):
             k_state = self._kv_chunk_state(producer_state, h, num_chunks=num_chunks)

@@ -64,7 +64,8 @@ mha_fwd(Tensor &q,   // (b, s_q, h, d) or (total_q, h, d) if there is cu_seqlens
         const std::optional<Tensor> &s_aux_,
         int const cp_world_size,
         int const cp_rank,
-        const std::optional<Tensor> &cp_tot_seqused_k
+        const std::optional<Tensor> &cp_tot_seqused_k,
+        bool const batch_invariant
 );
 
 // Only applicable to the case where seqused_k (i.e. cache_seqlens) is available
@@ -92,7 +93,8 @@ mha_fwd_get_scheduler_metadata(
         bool has_softcap,
         int num_splits,
         std::optional<bool> pack_gqa_,
-        int const sm_margin
+        int const sm_margin,
+        bool const batch_invariant
 );
 
 namespace {
@@ -157,7 +159,8 @@ std::vector<Tensor> mha_fwd_stable(
     std::optional<Tensor> s_aux,
     int64_t cp_world_size,
     int64_t cp_rank,
-    std::optional<Tensor> cp_tot_seqused_k) {
+    std::optional<Tensor> cp_tot_seqused_k,
+    bool batch_invariant) {
   return mha_fwd(
       q, k, v,
       k_new,
@@ -193,7 +196,8 @@ std::vector<Tensor> mha_fwd_stable(
       s_aux,
       narrow_int64_to_int(cp_world_size, "cp_world_size"),
       narrow_int64_to_int(cp_rank, "cp_rank"),
-      cp_tot_seqused_k);
+      cp_tot_seqused_k,
+      batch_invariant);
 }
 
 Tensor mha_fwd_get_scheduler_metadata_stable(
@@ -219,7 +223,8 @@ Tensor mha_fwd_get_scheduler_metadata_stable(
     bool has_softcap,
     int64_t num_splits,
     std::optional<bool> pack_gqa,
-    int64_t sm_margin) {
+    int64_t sm_margin,
+    bool batch_invariant) {
   return mha_fwd_get_scheduler_metadata(
       narrow_int64_to_int(batch_size, "batch_size"),
       narrow_int64_to_int(max_seqlen_q, "max_seqlen_q"),
@@ -243,7 +248,8 @@ Tensor mha_fwd_get_scheduler_metadata_stable(
       has_softcap,
       narrow_int64_to_int(num_splits, "num_splits"),
       pack_gqa,
-      narrow_int64_to_int(sm_margin, "sm_margin"));
+      narrow_int64_to_int(sm_margin, "sm_margin"),
+      batch_invariant);
 }
 
 } // namespace
@@ -288,7 +294,8 @@ STABLE_TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, ops) {
             "    Tensor?  s_aux,"
             "    int      cp_world_size,"
             "    int      cp_rank,"
-            "    Tensor?  cp_tot_seqused_k) -> Tensor[]");
+            "    Tensor?  cp_tot_seqused_k,"
+            "    bool     batch_invariant=False) -> Tensor[]");
 
     ops.def("get_scheduler_metadata("
             "    int      batch_size,"
@@ -313,7 +320,8 @@ STABLE_TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, ops) {
             "    bool     has_softcap,"
             "    int      num_splits,"
             "    bool?    pack_gqa,"
-            "    int      sm_margin) -> Tensor");
+            "    int      sm_margin,"
+            "    bool     batch_invariant=False) -> Tensor");
 }
 
 STABLE_TORCH_LIBRARY_IMPL_EXPAND(TORCH_EXTENSION_NAME, CUDA, ops) {

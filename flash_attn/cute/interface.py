@@ -1345,11 +1345,14 @@ def _flash_attn_fwd(
             if kv_keys is None
             else num_head_kv * kv_keys * (head_dim + head_dim_v) * k.element_size()
         )
+        # None when cross-compiling without a matching local GPU: the L2 rule then keeps 1 CTA.
+        l2_bytes = get_l2_cache_bytes(device.index, arch)
         # A cluster rounds each sequence's CTA count up to a multiple of 2.
         # The L2 rule applies only when this does not add a wave.
         if qhead_per_kvhead <= 2 or (
             kv_bytes is not None
-            and kv_bytes > get_l2_cache_bytes(device.index)
+            and l2_bytes is not None
+            and kv_bytes > l2_bytes
             and batch_size * num_head_kv * 2 <= get_num_sms_for_selection(device.index, arch)
         ):
             assert SM90_HD512_KV_CLUSTER_M <= 2, "tensormap workspace bound assumes <= 2 CTAs"
@@ -2204,6 +2207,7 @@ def _flash_attn_fwd(
             output_scale=output_scale,
             _arch=arch,
             hd512_combine=sm90_hd512,
+            max_seqlen_q=host_max_seqlen_q if has_max_seqlen_q_hint else None,
         )
         if lse is not None and qv is not None:
             lse.copy_(lse_combine)
@@ -4722,6 +4726,30 @@ def combine_kernel_geometry(head_dim: int, num_splits: int) -> Tuple[int, int, i
     return tile_m, k_block_size, log_max_splits
 
 
+def _combine_row_tiles(
+    out_partial: torch.Tensor,
+    cu_seqlens: Optional[torch.Tensor],
+    seqused: Optional[torch.Tensor],
+    tile_m: int,
+    max_seqlen_q: Optional[int] = None,
+) -> int:
+    """Row tiles in the combine grid: per batch item for dense input, else the grid bound of
+    SingleTileVarlenScheduler, capped by batch * ceil(max_seqlen_q * heads / tile_m) when the
+    caller gave a host max_seqlen_q (padding tiles of the bound do no work)."""
+    num_head = out_partial.shape[-2]
+    if cu_seqlens is None and seqused is None:
+        batch_size, seqlen = out_partial.shape[1], out_partial.shape[2]
+        return batch_size * math.ceil(seqlen * num_head / tile_m)
+    if cu_seqlens is not None:
+        batch_size, total_q = cu_seqlens.shape[0] - 1, out_partial.shape[1]
+    else:
+        batch_size, total_q = out_partial.shape[1], out_partial.shape[1] * out_partial.shape[2]
+    bound = (total_q * num_head + batch_size * (tile_m - 1)) // tile_m
+    if isinstance(max_seqlen_q, int):
+        bound = min(bound, batch_size * math.ceil(max_seqlen_q * num_head / tile_m))
+    return bound
+
+
 def _flash_attn_fwd_combine(
     out_partial: torch.Tensor,
     lse_partial: torch.Tensor,
@@ -4736,6 +4764,7 @@ def _flash_attn_fwd_combine(
     *,
     _arch: Optional[int] = None,
     hd512_combine: bool = False,
+    max_seqlen_q: Optional[int] = None,
 ) -> None:
     """Forward combine kernel for split attention computation.
 
@@ -4793,10 +4822,7 @@ def _flash_attn_fwd_combine(
     split_groups = 0
     use_pdl = False
     if hd512_combine and output_quant_key is None and head_dim == 512:
-        num_rows = out_partial.shape[1] * out_partial.shape[2] * (
-            out_partial.shape[3] if out_partial.dim() == 5 else 1
-        )
-        row_tiles = math.ceil(num_rows / tile_m)
+        row_tiles = _combine_row_tiles(out_partial, cu_seqlens, seqused, tile_m, max_seqlen_q)
         num_sms = get_num_sms_for_selection(
             out.device.index, _get_device_arch() if _arch is None else _arch
         )

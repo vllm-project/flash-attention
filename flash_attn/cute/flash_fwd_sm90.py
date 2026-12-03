@@ -1149,6 +1149,22 @@ class FlashAttentionForwardSm90(FlashAttentionForwardBase):
             qhead_per_kvhead_packgqa=self.qhead_per_kvhead if const_expr(self.pack_gqa) else 1,
             num_splits=num_splits,
         )
+        # Local kernel with per-sequence causal: a causal sequence keeps the left
+        # window and gets a zero right window, i.e. causal sliding-window attention.
+        # Producer, consumer and mask must all take their block ranges from it.
+        block_info_causal = None
+        if const_expr(mDynamicCausal is not None and self.is_local):
+            block_info_causal = BlockInfo(
+                self.tile_m,
+                self.tile_n,
+                False,
+                True,
+                self.is_split_kv,
+                window_size_left,
+                Int32(0),
+                qhead_per_kvhead_packgqa=self.qhead_per_kvhead if const_expr(self.pack_gqa) else 1,
+                num_splits=num_splits,
+            )
         AttentionMaskCls = partial(
             AttentionMask,
             self.tile_m,
@@ -1158,6 +1174,7 @@ class FlashAttentionForwardSm90(FlashAttentionForwardBase):
             qhead_per_kvhead_packgqa=self.qhead_per_kvhead if const_expr(self.pack_gqa) else 1,
         )
         self._mDynamicCausal = mDynamicCausal
+        self._block_info_causal = block_info_causal
         TileSchedulerCls = partial(TileScheduler.create, tile_sched_params)
 
         # Cluster wait before starting
@@ -1328,22 +1345,29 @@ class FlashAttentionForwardSm90(FlashAttentionForwardBase):
                 seqlen, m_block, split_idx, num_splits
             )
             # A bidirectional entry in a dynamic-causal batch owns a slice of
-            # the full KV range, not the causal range.  This must mirror the
-            # consumer's range calculation exactly: each emitted K/V stage has
-            # a matching consumer wait.
+            # the full KV range, not the causal range; a causal entry of a local
+            # kernel owns its causal window.  This must mirror the consumer's
+            # range calculation exactly: each emitted K/V stage has a matching
+            # consumer wait.
             if const_expr(self._mDynamicCausal is not None):
                 psc = self._mDynamicCausal[batch_idx]
-                if not psc:
-                    n_block_max_full = cute.ceil_div(seqlen.seqlen_k, self.tile_n)
-                    if const_expr(self.is_split_kv):
-                        num_n_blocks_per_split = cute.ceil_div(n_block_max_full, num_splits)
-                        n_block_min = split_idx * num_n_blocks_per_split
-                        n_block_max = cutlass.min(
-                            n_block_min + num_n_blocks_per_split, n_block_max_full
+                if const_expr(self.is_local):
+                    if psc:
+                        n_block_min, n_block_max = self._block_info_causal.get_n_block_min_max(
+                            seqlen, m_block, split_idx, num_splits
                         )
-                    else:
-                        n_block_min = Int32(0)
-                        n_block_max = n_block_max_full
+                else:
+                    if not psc:
+                        n_block_max_full = cute.ceil_div(seqlen.seqlen_k, self.tile_n)
+                        if const_expr(self.is_split_kv):
+                            num_n_blocks_per_split = cute.ceil_div(n_block_max_full, num_splits)
+                            n_block_min = split_idx * num_n_blocks_per_split
+                            n_block_max = cutlass.min(
+                                n_block_min + num_n_blocks_per_split, n_block_max_full
+                            )
+                        else:
+                            n_block_min = Int32(0)
+                            n_block_max = n_block_max_full
 
             # An empty SplitKV partition still needs the same one K and one V
             # pipeline transaction as the consumer's first/last-half sequence.
@@ -1628,20 +1652,30 @@ class FlashAttentionForwardSm90(FlashAttentionForwardBase):
                     )
                     if const_expr(self._mDynamicCausal is not None):
                         psc_producer = self._mDynamicCausal[batch_idx]
-                        if not psc_producer:
-                            # Mirror the consumer's bidirectional split range so the
-                            # producer loads exactly the K/V blocks the consumer
-                            # processes. Any divergence here deadlocks the pipeline.
-                            n_block_max_full = cute.ceil_div(seqlen.seqlen_k, self.tile_n)
-                            if const_expr(self.is_split_kv):
-                                num_n_blocks_per_split = cute.ceil_div(n_block_max_full, num_splits)
-                                n_block_min = split_idx * num_n_blocks_per_split
-                                n_block_max = cutlass.min(
-                                    n_block_min + num_n_blocks_per_split, n_block_max_full
+                        # Mirror the consumer's range so the producer loads exactly
+                        # the K/V blocks the consumer processes. Any divergence here
+                        # deadlocks the pipeline.
+                        if const_expr(self.is_local):
+                            if psc_producer:
+                                n_block_min, n_block_max = (
+                                    self._block_info_causal.get_n_block_min_max(
+                                        seqlen, m_block, split_idx, num_splits
+                                    )
                                 )
-                            else:
-                                n_block_min = Int32(0)
-                                n_block_max = n_block_max_full
+                        else:
+                            if not psc_producer:
+                                n_block_max_full = cute.ceil_div(seqlen.seqlen_k, self.tile_n)
+                                if const_expr(self.is_split_kv):
+                                    num_n_blocks_per_split = cute.ceil_div(
+                                        n_block_max_full, num_splits
+                                    )
+                                    n_block_min = split_idx * num_n_blocks_per_split
+                                    n_block_max = cutlass.min(
+                                        n_block_min + num_n_blocks_per_split, n_block_max_full
+                                    )
+                                else:
+                                    n_block_min = Int32(0)
+                                    n_block_max = n_block_max_full
                     # Clamp n_block to 0 when n_block_max == 0 (can happen with causal
                     # + pack_gqa when seqlen_k < tile_n). TMA handles n_block=-1
                     # gracefully (fills zeros), but cp.async would crash on
@@ -1651,11 +1685,17 @@ class FlashAttentionForwardSm90(FlashAttentionForwardBase):
                         if const_expr(self.use_tma_KV)
                         else cutlass.max(n_block_max - 1, 0)
                     )
-                    page_idx = (
-                        mPageTable[batch_idx, n_block]
-                        if const_expr(mPageTable is not None and self.use_tma_KV)
-                        else None
-                    )
+                    # An empty range (an empty SplitKV partition, or a tile with no
+                    # visible key) still issues one K and one V load, at blocks
+                    # n_block_max - 1 and n_block_min, which can lie outside the page
+                    # table. As in load_fp8, read physical page 0 instead: the
+                    # consumer masks or discards that block.
+                    is_empty_range = n_block_min >= n_block_max
+                    page_idx = None
+                    if const_expr(mPageTable is not None and self.use_tma_KV):
+                        page_idx = Int32(0)
+                        if not is_empty_range:
+                            page_idx = mPageTable[batch_idx, n_block]
 
                     # First iteration: load K on pipeline_k, Q on pipeline_q
                     if is_kv_load_warp:
@@ -1735,11 +1775,11 @@ class FlashAttentionForwardSm90(FlashAttentionForwardBase):
                                     page_idx=page_idx_prev,
                                 )
                             n_block = n_block_min
-                            page_idx = (
-                                mPageTable[batch_idx, n_block]
-                                if const_expr(mPageTable is not None)
-                                else None
-                            )
+                            page_idx = None
+                            if const_expr(mPageTable is not None):
+                                page_idx = Int32(0)
+                                if not is_empty_range:
+                                    page_idx = mPageTable[batch_idx, n_block]
                             pipeline_v.producer_acquire(kv_producer_state)
                             load_V(
                                 block=n_block, producer_state=kv_producer_state, page_idx=page_idx
@@ -1990,17 +2030,25 @@ class FlashAttentionForwardSm90(FlashAttentionForwardBase):
             )
             if const_expr(self._mDynamicCausal is not None):
                 psc_producer = self._mDynamicCausal[batch_idx]
-                if not psc_producer:
-                    n_block_max_full = cute.ceil_div(seqlen.seqlen_k, self.tile_n)
-                    if const_expr(self.is_split_kv):
-                        num_n_blocks_per_split = cute.ceil_div(n_block_max_full, num_splits)
-                        n_block_min = split_idx * num_n_blocks_per_split
-                        n_block_max = cutlass.min(
-                            n_block_min + num_n_blocks_per_split, n_block_max_full
+                # Mirror the consumer's range (see the mma loop): a local kernel's
+                # causal sequences take the zero-right-window range.
+                if const_expr(self.is_local):
+                    if psc_producer:
+                        n_block_min, n_block_max = self._block_info_causal.get_n_block_min_max(
+                            seqlen, m_block, split_idx, num_splits
                         )
-                    else:
-                        n_block_min = Int32(0)
-                        n_block_max = n_block_max_full
+                else:
+                    if not psc_producer:
+                        n_block_max_full = cute.ceil_div(seqlen.seqlen_k, self.tile_n)
+                        if const_expr(self.is_split_kv):
+                            num_n_blocks_per_split = cute.ceil_div(n_block_max_full, num_splits)
+                            n_block_min = split_idx * num_n_blocks_per_split
+                            n_block_max = cutlass.min(
+                                n_block_min + num_n_blocks_per_split, n_block_max_full
+                            )
+                        else:
+                            n_block_min = Int32(0)
+                            n_block_max = n_block_max_full
             # Keys below kv_idx_min are left of the local window for every query row of this
             # m_block (as in get_n_block_min_max), so the MMA warps mask them.
             kv_idx_min = None
@@ -2127,7 +2175,8 @@ class FlashAttentionForwardSm90(FlashAttentionForwardBase):
         if const_expr(not self.use_tma_KV):
             paged_kv_manager.load_page_table(n_block)
         elif const_expr(mPageTable is not None):
-            page_idx = mPageTable[batch_idx, n_block]
+            # n_block is -1 for a tile with no visible key: stay inside the table.
+            page_idx = mPageTable[batch_idx, cutlass.max(n_block, 0)]
         if is_kv_load_warp:
             issue_kv(n_block, kv_producer_state, page_idx)
         if const_expr(not self.use_tma_KV):
@@ -2201,7 +2250,8 @@ class FlashAttentionForwardSm90(FlashAttentionForwardBase):
                 load_Q(tma_bar_ptr=pipeline_q.sync_object_full.get_barrier(0))
             page_idx = None
             if const_expr(mPageTable is not None):
-                page_idx = mPageTable[batch_idx, n_block]
+                # n_block is -1 for a tile with no visible key: stay inside the table.
+                page_idx = mPageTable[batch_idx, cutlass.max(n_block, 0)]
             if const_expr(load_Q_cpasync is not None):
                 load_Q_cpasync()
             issue_kv(n_block, kv_producer_state, page_idx)
@@ -2758,17 +2808,25 @@ class FlashAttentionForwardSm90(FlashAttentionForwardBase):
                 # The previous code only reset n_block_max to the global max while
                 # leaving n_block_min at its split offset, so splits overlapped and
                 # keys were double-counted -> corrupted softmax (rel_err ~0.33).
-                if not psc:
-                    n_block_max_full = cute.ceil_div(seqlen.seqlen_k, self.tile_n)
-                    if const_expr(self.is_split_kv):
-                        num_n_blocks_per_split = cute.ceil_div(n_block_max_full, num_splits)
-                        n_block_min = split_idx * num_n_blocks_per_split
-                        n_block_max = cutlass.min(
-                            n_block_min + num_n_blocks_per_split, n_block_max_full
+                # A local kernel's static range is already the bidirectional
+                # window; its causal sequences take the zero-right-window range.
+                if const_expr(self.is_local):
+                    if psc:
+                        n_block_min, n_block_max = self._block_info_causal.get_n_block_min_max(
+                            seqlen, m_block, split_idx, num_splits
                         )
-                    else:
-                        n_block_min = Int32(0)
-                        n_block_max = n_block_max_full
+                else:
+                    if not psc:
+                        n_block_max_full = cute.ceil_div(seqlen.seqlen_k, self.tile_n)
+                        if const_expr(self.is_split_kv):
+                            num_n_blocks_per_split = cute.ceil_div(n_block_max_full, num_splits)
+                            n_block_min = split_idx * num_n_blocks_per_split
+                            n_block_max = cutlass.min(
+                                n_block_min + num_n_blocks_per_split, n_block_max_full
+                            )
+                        else:
+                            n_block_min = Int32(0)
+                            n_block_max = n_block_max_full
             # Mirror load_fp8: empty partitions consume a known-valid dummy
             # K/V pair so the pipeline transaction count stays matched.  Their
             # partial result is suppressed before SplitKV combine below.
@@ -2826,8 +2884,16 @@ class FlashAttentionForwardSm90(FlashAttentionForwardBase):
                         seqlen, m_block, n_block_min
                     )
                     if const_expr(self._mDynamicCausal is not None):
-                        if not psc:
-                            n_block_min_causal_local_mask = n_block_min
+                        if const_expr(self.is_local):
+                            if psc:
+                                n_block_min_causal_local_mask = (
+                                    self._block_info_causal.get_n_block_min_causal_local_mask(
+                                        seqlen, m_block, n_block_min
+                                    )
+                                )
+                        else:
+                            if not psc:
+                                n_block_min_causal_local_mask = n_block_min
                     # if cute.arch.thread_idx()[0] == 128: cute.printf("n_block_min_causal_local_mask = {}", n_block_min_causal_local_mask)
                     for n_tile in cutlass.range(
                         n_block_max - n_block_min_causal_local_mask, unroll=1
@@ -2937,18 +3003,27 @@ class FlashAttentionForwardSm90(FlashAttentionForwardBase):
                         else:
                             sink_val.fill(-Float32.inf)
 
+            # An empty partition may have consumed a dummy or out-of-range K/V
+            # block: drop its softmax state, so that only the learnable sink (kept
+            # by split 0, see sink_val above) is left in the LSE.
+            if is_empty_split:
+                softmax_tile.reset()
+
             # normalize acc_O by row_sum and calculate the lse
             row_scale = softmax_tile.finalize(final_scale=v_descale_tile, sink_val=sink_val)
             softmax_tile.rescale_O(acc_O, row_scale)
 
             # Make an empty partition contribute zero weight to SplitKV combine.
-            # This also defines an all-empty sequence as a zero output.
+            # This also defines an all-empty sequence as a zero output. With a
+            # learnable sink, split 0 keeps LSE == sink: the sink is the only
+            # softmax entry of those rows.
             if is_empty_split:
                 acc_O.fill(Float32(0.0))
-                # A non-split launch keeps the learnable sink's LSE, as before;
-                # FP8 consumed a dummy K/V block, so its LSE is not meaningful.
-                if const_expr(self.is_split_kv or self.fp8_kv_dequant):
+                if const_expr(learnable_sink is None):
                     softmax_tile.row_sum.fill(-Float32.inf)
+                elif const_expr(self.is_split_kv):
+                    if split_idx > 0:
+                        softmax_tile.row_sum.fill(-Float32.inf)
 
             # ///////////////////////////////////////////////////////////////////////////////
             # Epilogue

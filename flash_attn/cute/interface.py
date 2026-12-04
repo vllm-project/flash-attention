@@ -4776,6 +4776,35 @@ def combine_kernel_geometry(head_dim: int, num_splits: int) -> Tuple[int, int, i
     return tile_m, k_block_size, log_max_splits
 
 
+# head_dim 512 combine selection (_hd512_combine_config). The split-group combine gives each row
+# tile more CTAs; the standard combine (k_block_size 128, no split groups) is faster for few splits.
+HD512_COMBINE_STANDARD_MAX_SPLITS = 8  # up to this many splits: standard combine
+# From this many splits each CTA has enough work that a second wave of CTAs pays off.
+HD512_COMBINE_TWO_WAVES_MIN_SPLITS = 100
+
+
+def _hd512_combine_config(
+    num_splits: int, row_tiles: int, num_sms: int, head_dim: int = 512
+) -> Tuple[int, int]:
+    """(k_block_size, split_groups) of the head_dim 512 combine for num_splits partials over
+    row_tiles row tiles of 8 rows.
+
+    Few splits: the standard combine. Otherwise the narrowest k_block_size in (16, 32, 64) whose
+    row_tiles * head_dim / k_block_size CTAs fit in one wave, or in two waves from
+    HD512_COMBINE_TWO_WAVES_MIN_SPLITS splits. No fitting width: the standard combine.
+    """
+    if num_splits <= HD512_COMBINE_STANDARD_MAX_SPLITS:
+        return 128, 0
+    max_ctas = num_sms * (2 if num_splits >= HD512_COMBINE_TWO_WAVES_MIN_SPLITS else 1)
+    for kb in (16, 32, 64):
+        if row_tiles * (head_dim // kb) <= max_ctas:
+            # 256 threads x 4 columns each / (8 rows x kb columns) = 128 // kb groups. A
+            # k_block_size below 128 always comes with split groups: the standard combine
+            # (split_groups 0) needs k_block_size 128 at 8-row tiles.
+            return kb, 128 // kb
+    return 128, 0
+
+
 def _combine_row_tiles(
     out_partial: torch.Tensor,
     cu_seqlens: Optional[torch.Tensor],
@@ -4833,8 +4862,9 @@ def _flash_attn_fwd_combine(
         num_splits_dynamic_ptr: Dynamic number of splits per batch
         semaphore_to_reset: Semaphore for synchronization
         k_block_size: Block size for head dimension
-        hd512_combine: set by the SM90 hdim 512 forward. Uses the split-group combine when there
-            are few rows and many splits, and launches the combine as a PDL dependent.
+        hd512_combine: set by the SM90 hdim 512 forward. Picks the standard or the split-group
+            combine by split and row-tile count (_hd512_combine_config), and launches the combine as
+            a PDL dependent.
 
     Returns:
         None
@@ -4867,7 +4897,8 @@ def _flash_attn_fwd_combine(
     num_splits = out_partial.shape[0]
     assert num_splits <= 256
     tile_m, k_block_size, log_max_splits = combine_kernel_geometry(head_dim, num_splits)
-    # Split-group combine: more CTAs when there are few rows and many splits (decode, MTP verify).
+    # Split-group combine: more CTAs when there are few rows and many splits (decode, MTP verify);
+    # the standard combine for few splits (_hd512_combine_config).
     # Every hd512 combine is launched as a PDL dependent of the forward kernel.
     split_groups = 0
     use_pdl = False
@@ -4876,11 +4907,8 @@ def _flash_attn_fwd_combine(
         num_sms = get_num_sms_for_selection(
             out.device.index, _get_device_arch() if _arch is None else _arch
         )
-        for kb in (16, 32, 64):
-            if row_tiles * (head_dim // kb) <= num_sms:
-                # 256 threads x 4 columns each / (8 rows x kb columns) = 128 // kb groups
-                k_block_size, split_groups = kb, 128 // kb
-                break
+        k_block_size, split_groups = _hd512_combine_config(num_splits, row_tiles, num_sms, head_dim)
+        assert (k_block_size, split_groups) == (128, 0) or k_block_size * split_groups == 128
         use_pdl = True
 
     # Create combine kernel configuration

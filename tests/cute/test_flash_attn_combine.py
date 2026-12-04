@@ -67,6 +67,32 @@ def test_splitkv_forwards_explicit_arch(monkeypatch):
         _flash_attn_fwd(q, k, v, num_splits=2, _arch=100)
 
 
+def test_combine_row_tiles_match_the_grid():
+    """32 single-token sequences with one head need 32 row tiles of 8 rows, not 4."""
+    dense = torch.empty(64, 32, 1, 1, 512, device="meta")
+    assert interface._combine_row_tiles(dense, None, None, 8) == 32
+    varlen = torch.empty(64, 32, 1, 512, device="meta")
+    cu_seqlens = torch.empty(33, dtype=torch.int32, device="meta")
+    assert interface._combine_row_tiles(varlen, cu_seqlens, None, 8) == 32
+    # 10 rows in 2 sequences: the bound allows one partial tile per sequence.
+    varlen = torch.empty(64, 5, 2, 512, device="meta")
+    cu_seqlens = torch.empty(3, dtype=torch.int32, device="meta")
+    assert interface._combine_row_tiles(varlen, cu_seqlens, None, 8) == 3
+    # A host max_seqlen_q caps varlen at ceil(max_seqlen_q * heads / tile_m) tiles per sequence:
+    # 2 sequences of 4 tokens with 8 heads need 8 tiles, the bound allows 9.
+    varlen = torch.empty(64, 8, 8, 512, device="meta")
+    bound = interface._combine_row_tiles(varlen, cu_seqlens, None, 8)
+    assert bound == 9
+    capped = interface._combine_row_tiles(varlen, cu_seqlens, None, 8, max_seqlen_q=4)
+    assert capped == 8 and capped <= bound
+    # A max_seqlen_q above the actual lengths leaves the bound in place.
+    assert interface._combine_row_tiles(varlen, cu_seqlens, None, 8, max_seqlen_q=8) == bound
+    # The 32 single-token sequences keep 32 row tiles with max_seqlen_q given.
+    varlen = torch.empty(64, 32, 1, 512, device="meta")
+    cu_seqlens = torch.empty(33, dtype=torch.int32, device="meta")
+    assert interface._combine_row_tiles(varlen, cu_seqlens, None, 8, max_seqlen_q=1) == 32
+
+
 def test_flash_attn_combine_batch_idx_keyword_compatibility(monkeypatch):
     captured_batch_indices = []
 

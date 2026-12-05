@@ -4655,25 +4655,29 @@ def test_flash_attn_fp8_qkv_unused_v_cache_sm90(layout, num_splits):
 
 
 @pytest.mark.skipif(not IS_SM90, reason="SM90 hdim 512 forward")
-@pytest.mark.parametrize("paged", [False, True])
+@pytest.mark.parametrize("page_size", [None, 64, 128, 256])
 @pytest.mark.parametrize("mha_type", ["mha", "gqa"])
 @pytest.mark.parametrize("causal", [False, True])
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
 @pytest.mark.parametrize("seqlen_q,seqlen_k", [(1, 2048), (64, 128), (256, 1024)])
 @maybe_fake_tensor_mode(USE_FAKE_TENSOR)
-def test_flash_attn_hdim512_multi_kv_block_sm90(seqlen_q, seqlen_k, dtype, causal, mha_type, paged):
+def test_flash_attn_hdim512_multi_kv_block_sm90(
+    seqlen_q, seqlen_k, dtype, causal, mha_type, page_size
+):
     """SM90 hdim 512 forward over more than one KV block.
 
     For hdim > 256 both MMA warpgroups read the whole shared P tile in the PV GEMM.
     Single-KV-block cases cannot expose a missing cross-warpgroup sync on sP, so every
     case here spans >= 2 KV blocks (tile_n = 64). Also checks run-to-run determinism.
+    page_size None runs dense K/V; 128 and 256 hold several KV blocks per page.
     """
-    device, d, batch_size, nheads, page_size = "cuda", 512, 2, 8, 64
+    device, d, batch_size, nheads = "cuda", 512, 2, 8
+    paged = page_size is not None
     nheads_k = nheads if mha_type == "mha" else 2
     torch.random.manual_seed(0)
     q = torch.randn(batch_size, seqlen_q, nheads, d, device=device, dtype=dtype)
     k_cache, v_cache, page_table, k_cache_paged, v_cache_paged, _ = _generate_block_kvcache(
-        seqlen_k, page_size, batch_size, nheads_k, d, d, device, dtype, dtype
+        seqlen_k, page_size or 64, batch_size, nheads_k, d, d, device, dtype, dtype
     )
     k_cache, v_cache = k_cache.contiguous(), v_cache.contiguous()
 
@@ -4702,6 +4706,73 @@ def test_flash_attn_hdim512_multi_kv_block_sm90(seqlen_q, seqlen_k, dtype, causa
     print_diff_stats("Output", out, out_ref, out_pt)
     check_tensor_vs_ref("Output", out, out_ref, out_pt)
     assert torch.equal(out, run()), "hdim 512 forward is not deterministic across launches"
+
+
+@pytest.mark.skipif(not IS_SM90 or USE_FAKE_TENSOR, reason="SM90 hdim 512 forward")
+@pytest.mark.parametrize("page_size", [32, 64, 128, 256])
+@pytest.mark.parametrize("num_splits", [1, 3])
+def test_flash_attn_hdim512_page_size_sm90(page_size, num_splits, monkeypatch):
+    """Paged hdim 512 K/V takes the TMA path when page_size is a multiple of tile_n (64), and
+    the output does not depend on the page size: the same tokens paged at page_size and at
+    64 give bitwise equal O and LSE."""
+    device, d, nheads, nheads_k, tile_n = "cuda", 512, 8, 1, 64
+    seqlens_q, seqlens_k = [1, 77, 5], [1000, 333, 2048]
+    max_k = max(seqlens_k)
+    torch.random.manual_seed(0)
+    q = torch.randn(sum(seqlens_q), nheads, d, device=device, dtype=torch.bfloat16)
+    k = torch.randn(len(seqlens_k), max_k, nheads_k, d, device=device, dtype=torch.bfloat16)
+    v = torch.randn_like(k)
+    cu_seqlens_q = torch.tensor([0, *itertools.accumulate(seqlens_q)], device=device).int()
+    seqused_k = torch.tensor(seqlens_k, device=device, dtype=torch.int32)
+
+    def paged(ps):
+        pages_per_seq = math.ceil(max_k / ps)
+        num_pages = pages_per_seq * len(seqlens_k)
+        perm = torch.randperm(num_pages, device=device)
+        page_table = perm.view(len(seqlens_k), pages_per_seq).int()
+        shape = (num_pages, ps, nheads_k, d)
+        k_paged = torch.zeros(shape, device=device, dtype=k.dtype)
+        v_paged = torch.zeros_like(k_paged)
+        pad = pages_per_seq * ps - max_k
+        for src, dst in ((k, k_paged), (v, v_paged)):
+            padded = torch.nn.functional.pad(src, (0, 0, 0, 0, 0, pad))
+            dst[perm] = padded.view(num_pages, ps, nheads_k, d)
+        return k_paged, v_paged, page_table
+
+    kernels = []
+    sm90_init = flash_attn_interface.FlashAttentionForwardSm90.__init__
+
+    def record_init(self, *args, **kwargs):
+        sm90_init(self, *args, **kwargs)
+        kernels.append(self)
+
+    monkeypatch.setattr(flash_attn_interface.FlashAttentionForwardSm90, "__init__", record_init)
+    monkeypatch.setattr(_flash_attn_fwd, "compile_cache", JITCache())
+    results = []
+    for ps in (page_size, tile_n):
+        k_paged, v_paged, page_table = paged(ps)
+        out, lse, *_ = _flash_attn_fwd(
+            q,
+            k_paged,
+            v_paged,
+            cu_seqlens_q=cu_seqlens_q,
+            seqused_k=seqused_k,
+            max_seqlen_q=max(seqlens_q),
+            max_seqlen_k=max_k,
+            page_table=page_table,
+            causal=True,
+            num_splits=num_splits,
+            return_lse=True,
+        )
+        results.append((out, lse))
+    tma = page_size % tile_n == 0
+    assert kernels[0].use_tma_KV == tma and kernels[0].kv_split_hdim == tma
+    assert kernels[0].kv_tiles_per_page == (page_size // tile_n if tma else 1)
+    (out, lse), (out_ref, lse_ref) = results
+    if tma:
+        assert torch.equal(out, out_ref) and torch.equal(lse, lse_ref)
+    else:
+        torch.testing.assert_close(out, out_ref, atol=1e-2, rtol=1e-2)
 
 
 def _run_fp8_paged_decode(q, k, v, page_size=128):

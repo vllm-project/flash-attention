@@ -30,6 +30,7 @@ from flash_attn.cute.config import (
     bwd_q_subtile_factor,
     bwd_selection_reads_num_sms,
     config_kv_subtile_factor,
+    fits_two_ctas_sm90_native_fp8,
     select_bwd_config,
     select_fwd_config,
     select_mla_fwd_config,
@@ -54,6 +55,7 @@ from flash_attn.cute import fa_logging
 from flash_attn.cute.cute_dsl_utils import (
     get_aux_tensor_metadata,
     get_broadcast_dims,
+    get_l2_cache_bytes,
     get_num_sms_for_selection,
     maybe_contiguous,
     to_cute_aux_tensor,
@@ -99,6 +101,10 @@ from flash_attn.cute.block_sparsity import (
 )
 
 BIN_BATCH_SEARCH_THRESH = 256  # above this batch size SingleTileVarlenScheduler gets a batch-lookup aid
+# SM90 head_dim 512: number of hdim chunks K is loaded and released in.
+SM90_HD512_K_CHUNKS: int = 4
+# SM90 head_dim 512: number of CTAs that share each K / V load.
+SM90_HD512_KV_CLUSTER_M: int = 2
 # Where the cu hint applies, use an O(1) flat-block -> batch lookup instead of the binary search.
 USE_BLOCKS_TO_BATCH: bool = True
 
@@ -168,6 +174,51 @@ torch2cute_dtype_map = {
 }
 
 _LEARNABLE_SINK_DTYPES = (torch.float16, torch.bfloat16, torch.float32)
+
+def _classify_descale_layout(t, name, batch_size, num_head_kv, device):
+    """Validate one native FP8 descale and return its compile-time layout class: None (absent),
+    () (0-d scalar), or (batch_broadcast, head_broadcast) for a (batch_size, num_head_kv) tensor.
+
+    Broadcast (stride 0) descales, e.g. a per-tensor scale passed through .expand(), are used as
+    is instead of being copied to a contiguous tensor.
+    """
+    if t is None:
+        return None
+    assert t.dtype == torch.float32, f"{name} dtype {t.dtype} != expected {torch.float32}"
+    assert t.device == device, f"{name} device {t.device} != expected {device}"
+    if t.ndim == 0:
+        return ()
+    assert t.ndim == 2, f"{name} must be rank 0 or rank 2, got rank {t.ndim}"
+    expected_shape = (batch_size, num_head_kv)
+    assert tuple(t.shape) == expected_shape, f"{name} shape {t.shape} != expected {expected_shape}"
+    batch_stride, head_stride = t.stride()
+    assert batch_stride >= 0 and head_stride >= 0, (
+        f"{name} must not have negative strides, got {t.stride()}"
+    )
+    layout = (batch_stride == 0, head_stride == 0)
+    # A non-broadcast dimension must be laid out contiguously.
+    supported = {
+        (True, True): True,
+        (True, False): head_stride == 1,
+        (False, True): True,
+        (False, False): tuple(t.stride()) == _contiguous_stride(t.shape),
+    }[layout]
+    assert supported, (
+        f"{name} has unsupported strides {t.stride()}; expected both-broadcast, "
+        "batch-broadcast, head-broadcast, or contiguous layout"
+    )
+    return layout
+
+
+def _to_cute_descale(t, layout_class):
+    if t is None:
+        return None
+    if layout_class == (False, False):
+        # Contiguous rank-2 descales have a unit head stride. Naming that dimension avoids
+        # ambiguous singleton (1, 1) layouts while keeping the batch shape/stride dynamic.
+        return to_cute_tensor(t, assumed_align=4, leading_dim=1)
+    # Scalar and broadcast layouts keep their exact runtime shape and strides.
+    return to_cute_tensor(t, assumed_align=4, fully_dynamic=True)
 
 
 def _contiguous_stride(shape):
@@ -595,6 +646,7 @@ def _flash_attn_fwd(
     seqlen_k_per_split: Optional[int] = None,
     disable_scheduler_metadata: bool = False,
     gather_bwd_recompute_p: bool = False,
+    out_dtype: Optional[torch.dtype] = None,
     *,
     config: FwdConfig | MlaFwdConfig | None = None,
 ) -> Tuple[
@@ -611,6 +663,7 @@ def _flash_attn_fwd(
             The returned LSE supports taking gradient.
         out: Optional pre-allocated output tensor. If None, will be allocated internally.
             FP8 (e4m3fn) dtype is selected automatically when `output_scale` is set.
+            For SM90 native FP8 (E4M3 Q/K/V), its dtype (fp16 or bf16) is authoritative.
         lse: Optional pre-allocated log-sum-exp tensor. If None, will be allocated when needed.
         aux_tensors: Some score_mods will want to read from global aux_tensors. This is how we thread them through to the inner kernel.
         aux_scalars: Runtime scalar captures used by score_mod or mask_mod.
@@ -625,6 +678,11 @@ def _flash_attn_fwd(
             and above 896 Q saturates silently. Fold larger Q into k_descale.
         config: Fully resolved forward config, or None for the default: an MlaFwdConfig with qv,
             else a FwdConfig.
+        q_descale/k_descale/v_descale: FP8 dequantization scales. For SM90 native FP8
+            each is a 0-d tensor or a (batch_size, num_head_kv) float32 tensor, which
+            may be broadcast (stride 0) along either dimension.
+        out_dtype: SM90 native FP8 output dtype, torch.float16 or torch.bfloat16. When
+            omitted, a supplied `out` is authoritative; otherwise the output is bf16.
     """
     aux_scalars = tuple(aux_scalars) if aux_scalars else None
     requires_grad = any(
@@ -636,11 +694,6 @@ def _flash_attn_fwd(
     assert v is not None
     # MLA needs K and V to share one descale tensor: check identity before maybe_contiguous
     kv_descale_shared = k_descale is not None and k_descale is v_descale
-    q_descale, k_descale, v_descale = [
-        maybe_contiguous(t, align_bytes=4) for t in (q_descale, k_descale, v_descale)
-    ]
-    if kv_descale_shared:
-        v_descale = k_descale
     page_table = maybe_contiguous(page_table, align_bytes=4)
     learnable_sink = maybe_contiguous(learnable_sink, align_bytes=4)
     gather_kv_indices = maybe_contiguous(gather_kv_indices, align_bytes=16)
@@ -781,8 +834,56 @@ def _flash_attn_fwd(
     qhead_per_kvhead = num_head // num_head_kv
 
     is_fp8 = v.dtype in (torch.float8_e4m3fn, torch.float8_e5m2) and not fp8_kv_dequant
+    # SM90 native FP8: E4M3 Q/K/V on FP8 WGMMA, fp16/bf16 output.
+    native_fp8 = arch // 10 == 9 and is_fp8
+    if native_fp8:
+        assert qv is None, "SM90 native FP8 does not support Qv/MLA"
+        assert block_sparse_tensors is None, "SM90 native FP8 does not support block sparsity"
+        assert q is not None and k is not None, (
+            "SM90 native FP8 requires explicit Q, K, and V tensors"
+        )
+        assert q.dtype == k.dtype == v.dtype == torch.float8_e4m3fn, (
+            "SM90 native FP8 requires E4M3 Q, K, and V; E5M2 is not supported"
+        )
+        assert (head_dim, head_dim_v) in {
+            (64, 64),
+            (96, 96),
+            (128, 128),
+            (192, 192),
+            (256, 256),
+            (192, 128),
+        }, (
+            "SM90 native FP8 supports equal head_dim/head_dim_v in {64, 96, 128, 192, 256} "
+            f"and (192, 128); got ({head_dim}, {head_dim_v})"
+        )
+        if any(t is not None and t.requires_grad for t in (q_descale, k_descale, v_descale)):
+            raise NotImplementedError("SM90 native FP8 descales cannot require gradients.")
+    else:
+        q_descale, k_descale, v_descale = [
+            maybe_contiguous(t, align_bytes=4) for t in (q_descale, k_descale, v_descale)
+        ]
+        if kv_descale_shared:
+            v_descale = k_descale
     if (is_fp8 or fp8_kv_dequant) and requires_grad:
         raise NotImplementedError("FA4 CuTe FP8 backward is not supported yet (forward-only).")
+    native_fp8_out_dtype = None
+    if native_fp8:
+        assert output_scale is None, "SM90 native FP8 does not support FP8 output"
+        assert out_dtype in (None, torch.float16, torch.bfloat16), (
+            "SM90 native FP8 out_dtype must be torch.float16 or torch.bfloat16"
+        )
+        if out is not None:
+            assert out.dtype in (torch.float16, torch.bfloat16), (
+                "SM90 native FP8 out must have dtype torch.float16 or torch.bfloat16"
+            )
+            assert out_dtype is None or out_dtype == out.dtype, (
+                f"SM90 native FP8 out_dtype {out_dtype} does not match out.dtype {out.dtype}"
+            )
+            native_fp8_out_dtype = out.dtype
+        else:
+            native_fp8_out_dtype = torch.bfloat16 if out_dtype is None else out_dtype
+    else:
+        assert out_dtype is None, "out_dtype is only supported for SM90 native FP8"
     if output_scale is not None:
         assert output_scale.dtype == torch.float32, "output_scale must be float32"
         assert output_scale.numel() == 1, "output_scale must be a scalar (numel == 1) tensor"
@@ -796,7 +897,9 @@ def _flash_attn_fwd(
         output_quant_key = "kFp8StaticTensorSym"
         output_scale = output_scale.reshape(1)
     else:
-        out_torch_dtype = torch.bfloat16 if is_fp8 else q_dtype
+        out_torch_dtype = (
+            native_fp8_out_dtype if native_fp8 else torch.bfloat16 if is_fp8 else q_dtype
+        )
         output_quant_key = None
     device = v.device
     q_batch_seqlen_shape = (batch_size, seqlen_q) if cu_seqlens_q is None else (total_q,)
@@ -843,7 +946,13 @@ def _flash_attn_fwd(
                 lse.copy_(learnable_sink if qv is not None else learnable_sink[:, None])
         return out, lse, None, None, None
 
-    if is_fp8 or fp8_kv_dequant:
+    descale_layouts = None
+    if native_fp8:
+        descale_layouts = tuple(
+            _classify_descale_layout(t, name, batch_size, num_head_kv, device)
+            for t, name in ((q_descale, "q_descale"), (k_descale, "k_descale"), (v_descale, "v_descale"))
+        )
+    elif is_fp8 or fp8_kv_dequant:
         for t, name in ((q_descale, "q_descale"), (k_descale, "k_descale"), (v_descale, "v_descale")):
             if t is not None:
                 _validate_tensor(
@@ -880,15 +989,17 @@ def _flash_attn_fwd(
             t if t is not None else identity_descale
             for t in (q_descale, k_descale, v_descale)
         ]
-    # Expanded scalar scales can have a zero stride even when every size is
-    # one; Tensor.contiguous() may preserve that layout. Copy only those
-    # tensors whose CuTe dynamic leading dimension is not actually unit-stride.
-    q_descale, k_descale, v_descale = [
-        t.clone(memory_format=torch.contiguous_format)
-        if t is not None and t.stride(-1) != 1
-        else t
-        for t in (q_descale, k_descale, v_descale)
-    ]
+    if not native_fp8:
+        # Expanded scalar scales can have a zero stride even when every size is
+        # one; Tensor.contiguous() may preserve that layout. Copy only those
+        # tensors whose CuTe dynamic leading dimension is not actually unit-stride.
+        # SM90 native FP8 keeps scalar and broadcast descales as classified above.
+        q_descale, k_descale, v_descale = [
+            t.clone(memory_format=torch.contiguous_format)
+            if t is not None and t.stride(-1) != 1
+            else t
+            for t in (q_descale, k_descale, v_descale)
+        ]
     if kv_descale_shared:
         v_descale = k_descale
     dtype = torch2cute_dtype_map[q_dtype]
@@ -898,7 +1009,9 @@ def _flash_attn_fwd(
         # fp16 selects the auxiliary layouts; mQ/mO keep the caller's fp16/bf16 dtypes.
         dtype = torch2cute_dtype_map[torch.float16]
     if is_fp8:
-        assert arch // 10 == 10, "FP8 is only supported on SM100 (compute capability 10.x) for FA4 CuTe."
+        assert arch // 10 == 10 or native_fp8, (
+            "FP8 inputs are only supported on SM90 and SM100 (compute capability 9.x/10.x) for FA4 CuTe."
+        )
     use_block_sparsity = block_sparse_tensors is not None
 
     causal, local, window_size_left, window_size_right = _resolve_causal_local_window(
@@ -907,6 +1020,8 @@ def _flash_attn_fwd(
 
     # Tensor hints cannot drive host selection or count as a caller-provided Q bound.
     has_max_seqlen_q_hint = max_seqlen_q is not None and not torch.is_tensor(max_seqlen_q)
+    max_seqlen_q_is_tensor = torch.is_tensor(max_seqlen_q)
+    max_seqlen_k_is_tensor = torch.is_tensor(max_seqlen_k)
     total_k = math.prod(v.shape[:-2])  # K/V tokens stored: dense b*s, varlen total, paged pool
     q_capacity = seqlen_q if cu_seqlens_q is None else total_q
     # A paged sequence is bounded by its page-table row, not the shared KV pool.
@@ -1003,6 +1118,13 @@ def _flash_attn_fwd(
                 f"FA4 SM90 FP8 MMA requires the paged-KV page_size == tile_n ({config.tile_n}); "
                 f"got page_size={page_size}."
             )
+    # SM90 native FP8 paged KV whose page size differs from tile_n: load each KV tile as
+    # tile_n / box_n page-aligned TMA boxes instead of falling back to cp.async.
+    native_fp8_tma_box_n = None
+    if native_fp8 and page_table is not None and page_size != config.tile_n:
+        box_n = math.gcd(page_size, config.tile_n)
+        if box_n % 8 == 0 and config.tile_n // box_n <= 32:
+            native_fp8_tma_box_n = box_n
 
     decode_splits = None
     if use_sparse_decode:
@@ -1182,6 +1304,66 @@ def _flash_attn_fwd(
     reuse_scheduler_metadata = scheduler_metadata is not None
     is_varlen_q = cu_seqlens_q is not None or seqused_q is not None
     cluster_shape_m = 2 if qv is None and config.use_2cta_instrs else 1
+    # SM90 head_dim 512 fast path for BF16 and FP16.
+    sm90_hd512 = (
+        arch // 10 == 9
+        and head_dim == 512
+        and head_dim_v == 512
+        and not fp8_kv_dequant
+        and not config.mma_pv_is_rs
+        and config.intra_wg_overlap
+        and config.tile_m == 64
+        and config.tile_n == 64
+        and not use_block_sparsity
+        and q_dtype in (torch.float16, torch.bfloat16)
+        and (score_mod is None or softcap is not None)
+        and mask_mod is None
+        and aux_tensors is None
+        and gather_kv_indices is None
+        and scheduler_metadata is None
+    )
+    # Paged K/V takes the TMA path when every tile lies inside one page.
+    sm90_hd512_kv_split = sm90_hd512 and (page_size is None or page_size % config.tile_n == 0)
+    sm90_kv_tiles_per_page = (
+        page_size // config.tile_n if sm90_hd512_kv_split and page_size is not None else 1
+    )
+    sm90_kv_cluster_m = 1
+    if (
+        sm90_hd512_kv_split
+        and not max_seqlen_q_is_tensor
+        and max_seqlen_q * (qhead_per_kvhead if config.pack_gqa else 1) > config.tile_m
+        and is_varlen_q
+        and not is_split_kv
+    ):
+        kv_keys = max_seqlen_k if not max_seqlen_k_is_tensor else None
+        if kv_keys is not None and local:
+            kv_keys = min(
+                kv_keys,
+                (window_size_right if window_size_right is not None else kv_keys)
+                + (window_size_left if window_size_left is not None else kv_keys)
+                + 1
+                + config.tile_m,
+            )
+        kv_bytes = (
+            None
+            if kv_keys is None
+            else num_head_kv * kv_keys * (head_dim + head_dim_v) * k.element_size()
+        )
+        # None when cross-compiling without a matching local GPU: the L2 rule then keeps 1 CTA.
+        l2_bytes = get_l2_cache_bytes(device.index, arch)
+        # A cluster rounds each sequence's CTA count up to a multiple of 2.
+        # The L2 rule applies only when this does not add a wave.
+        if qhead_per_kvhead <= 2 or (
+            kv_bytes is not None
+            and l2_bytes is not None
+            and kv_bytes > l2_bytes
+            and batch_size * num_head_kv * 2 <= get_num_sms_for_selection(device.index, arch)
+        ):
+            assert SM90_HD512_KV_CLUSTER_M <= 2, "tensormap workspace bound assumes <= 2 CTAs"
+            sm90_kv_cluster_m = SM90_HD512_KV_CLUSTER_M
+            cluster_shape_m = sm90_kv_cluster_m
+    # The split K/V producer is used only with the cluster, whose tail waits for V from warp 1.
+    sm90_hd512_split_kv_producer = sm90_kv_cluster_m > 1
     if qv is not None:
         # the MLA kernels write all num_splits partials (no per-batch dynamic split counts)
         assert scheduler_metadata is None, "scheduler_metadata is not supported with qv"
@@ -1390,6 +1572,8 @@ def _flash_attn_fwd(
         block_sparse_tensors is None or block_sparse_tensors.cu_block_idx_offsets is None,
         arch,
         paged_kv_tma,
+        native_fp8_tma_box_n,  # native FP8 paged KV as page-sized TMA boxes
+        sm90_kv_tiles_per_page,
         q_subtile_factor,
         kv_subtile_factor,
         num_splits_dynamic is not None,
@@ -1414,6 +1598,7 @@ def _flash_attn_fwd(
         tensormap_workspace is not None,
         output_quant_key,
         fp8_kv_dequant,
+        descale_layouts,
         # FP8 MMA uses a fixed fp16 auxiliary dtype, so `dtype` no longer captures
         # native Q/O tensor dtypes. Key on them explicitly for quantization and
         # epilogue selection. This is redundant for the other paths.
@@ -1421,7 +1606,43 @@ def _flash_attn_fwd(
         out_torch_dtype,
         # the decode kernel is a different class with a different grid and smem plan
         decode_splits,
+        sm90_kv_cluster_m,
+        sm90_hd512,
+        sm90_hd512_kv_split,
+        sm90_hd512_split_kv_producer,
     )
+    # SM90 native FP8 launch-shape choices; each one is part of the compile key.
+    heads_per_tile = qhead_per_kvhead if config.pack_gqa else 1
+    # One M block per batch sizes the grid from max_seqlen_q, so (as in FA2's varlen grid) a
+    # caller's max_seqlen_q must bound every batch's query length; without one it is total_q.
+    native_fp8_one_m_block_per_batch = (
+        native_fp8
+        and cu_seqlens_q is not None
+        and seqused_q is None
+        and not use_block_sparsity
+        and host_max_seqlen_q * heads_per_tile <= config.tile_m
+    )
+    native_fp8_direct_3d_grid = native_fp8_one_m_block_per_batch and batch_size <= 65535
+    native_fp8_ctas_per_sm = 1
+    if native_fp8:
+        num_ctas = (
+            batch_size
+            * (num_head_kv if config.pack_gqa else num_head)
+            * ((host_max_seqlen_q * heads_per_tile + config.tile_m - 1) // config.tile_m)
+            * num_splits
+        )
+        # Two CTAs per SM only pay off when the grid exceeds one wave.
+        native_fp8_ctas_per_sm = (
+            2
+            if num_ctas > num_sms
+            and fits_two_ctas_sm90_native_fp8(config.tile_m, config.tile_n, head_dim, head_dim_v)
+            else 1
+        )
+        compile_key += (
+            native_fp8_one_m_block_per_batch,
+            native_fp8_direct_3d_grid,
+            native_fp8_ctas_per_sm,
+        )
 
     if _needs_compile(_flash_attn_fwd.compile_cache, compile_key):
         current_stream = cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True)
@@ -1468,10 +1689,16 @@ def _flash_attn_fwd(
         else:
             lse_tensor = to_cute_tensor(lse, assumed_align=4)
 
-        q_descale_tensor, k_descale_tensor, v_descale_tensor = (
-            to_cute_tensor(t, assumed_align=4, leading_dim=1)
-            for t in (q_descale, k_descale, v_descale)
-        )
+        if native_fp8:
+            q_descale_tensor, k_descale_tensor, v_descale_tensor = (
+                _to_cute_descale(t, layout)
+                for t, layout in zip((q_descale, k_descale, v_descale), descale_layouts)
+            )
+        else:
+            q_descale_tensor, k_descale_tensor, v_descale_tensor = (
+                to_cute_tensor(t, assumed_align=4, leading_dim=1)
+                for t in (q_descale, k_descale, v_descale)
+            )
         descale_tensors_tensor = (
             DescaleTensors(
                 q_descale=q_descale_tensor,
@@ -1568,12 +1795,29 @@ def _flash_attn_fwd(
                 score_mod=score_mod,
                 has_aux_tensors=aux_tensors is not None,
                 q_subtile_factor=q_subtile_factor,
-                paged_kv_non_tma=page_size not in [None, config.tile_n],
+                paged_kv_non_tma=(
+                    page_size not in [None, config.tile_n]
+                    and native_fp8_tma_box_n is None
+                    and not sm90_hd512_kv_split
+                ),
                 registers=config.registers,
                 # SplitKV: forward writes FP32 partials, combine does the fold.
                 output_quant_key=output_quant_key if not is_split_kv else None,
                 kv_dtype=kv_dtype,  # K/V storage dtype (fp8)
                 fp8_kv_dequant=fp8_kv_dequant,
+                native_fp8=native_fp8,
+                native_fp8_o_dtype=(
+                    torch2cute_dtype_map[out_torch_dtype] if native_fp8 else None
+                ),
+                native_fp8_tma_box_n=native_fp8_tma_box_n,
+                native_fp8_direct_3d_grid=native_fp8_direct_3d_grid,
+                native_fp8_ctas_per_sm=native_fp8_ctas_per_sm,
+                kv_cluster_m=sm90_kv_cluster_m,
+                single_qk_wg=sm90_hd512,
+                kv_split_hdim=sm90_hd512_kv_split,
+                k_chunks=SM90_HD512_K_CHUNKS,
+                split_kv_producer=sm90_hd512_split_kv_producer,
+                kv_tiles_per_page=sm90_kv_tiles_per_page,
             )
         elif arch // 10 in [10, 11]:
             if output_quant_key is not None:
@@ -1970,6 +2214,8 @@ def _flash_attn_fwd(
             virtual_batch_idx=virtual_batch_idx if has_scheduler_metadata else None,
             output_scale=output_scale,
             _arch=arch,
+            hd512_combine=sm90_hd512,
+            max_seqlen_q=host_max_seqlen_q if has_max_seqlen_q_hint else None,
         )
         if lse is not None and qv is not None:
             lse.copy_(lse_combine)
@@ -4404,7 +4650,8 @@ def compile_flash_attn_varlen_func_from_specs(
 def _compile_fwd_combine(
     _arch, dtype, dtype_partial, head_dim, num_head, tile_m, k_block_size, log_max_splits,
     has_cu_seqlens, has_seqused, lse_leading_dim, has_virtual_batch_idx,
-    has_num_splits_dynamic, has_semaphore_to_reset, output_quant_key,
+    has_num_splits_dynamic, has_semaphore_to_reset, output_quant_key, split_groups=0,
+    use_pdl=False,
 ):
     """Compile fwd combine kernel using cute fake tensors (no real GPU tensors needed)."""
     sym = cute.sym_int
@@ -4419,6 +4666,8 @@ def _compile_fwd_combine(
         k_block_size=k_block_size,
         log_max_splits=log_max_splits,
         output_quant_key=output_quant_key,
+        split_groups=split_groups,
+        use_pdl=use_pdl,
     )
     if not fa_combine.can_implement(
         dtype, dtype_partial, head_dim, tile_m, k_block_size, log_max_splits,
@@ -4485,6 +4734,30 @@ def combine_kernel_geometry(head_dim: int, num_splits: int) -> Tuple[int, int, i
     return tile_m, k_block_size, log_max_splits
 
 
+def _combine_row_tiles(
+    out_partial: torch.Tensor,
+    cu_seqlens: Optional[torch.Tensor],
+    seqused: Optional[torch.Tensor],
+    tile_m: int,
+    max_seqlen_q: Optional[int] = None,
+) -> int:
+    """Row tiles in the combine grid: per batch item for dense input, else the grid bound of
+    SingleTileVarlenScheduler, capped by batch * ceil(max_seqlen_q * heads / tile_m) when the
+    caller gave a host max_seqlen_q (padding tiles of the bound do no work)."""
+    num_head = out_partial.shape[-2]
+    if cu_seqlens is None and seqused is None:
+        batch_size, seqlen = out_partial.shape[1], out_partial.shape[2]
+        return batch_size * math.ceil(seqlen * num_head / tile_m)
+    if cu_seqlens is not None:
+        batch_size, total_q = cu_seqlens.shape[0] - 1, out_partial.shape[1]
+    else:
+        batch_size, total_q = out_partial.shape[1], out_partial.shape[1] * out_partial.shape[2]
+    bound = (total_q * num_head + batch_size * (tile_m - 1)) // tile_m
+    if isinstance(max_seqlen_q, int):
+        bound = min(bound, batch_size * math.ceil(max_seqlen_q * num_head / tile_m))
+    return bound
+
+
 def _flash_attn_fwd_combine(
     out_partial: torch.Tensor,
     lse_partial: torch.Tensor,
@@ -4498,6 +4771,8 @@ def _flash_attn_fwd_combine(
     output_scale: Optional[torch.Tensor] = None,
     *,
     _arch: Optional[int] = None,
+    hd512_combine: bool = False,
+    max_seqlen_q: Optional[int] = None,
 ) -> None:
     """Forward combine kernel for split attention computation.
 
@@ -4516,6 +4791,8 @@ def _flash_attn_fwd_combine(
         num_splits_dynamic_ptr: Dynamic number of splits per batch
         semaphore_to_reset: Semaphore for synchronization
         k_block_size: Block size for head dimension
+        hd512_combine: set by the SM90 hdim 512 forward. Uses the split-group combine when there
+            are few rows and many splits, and launches the combine as a PDL dependent.
 
     Returns:
         None
@@ -4548,6 +4825,21 @@ def _flash_attn_fwd_combine(
     num_splits = out_partial.shape[0]
     assert num_splits <= 256
     tile_m, k_block_size, log_max_splits = combine_kernel_geometry(head_dim, num_splits)
+    # Split-group combine: more CTAs when there are few rows and many splits (decode, MTP verify).
+    # Every hd512 combine is launched as a PDL dependent of the forward kernel.
+    split_groups = 0
+    use_pdl = False
+    if hd512_combine and output_quant_key is None and head_dim == 512:
+        row_tiles = _combine_row_tiles(out_partial, cu_seqlens, seqused, tile_m, max_seqlen_q)
+        num_sms = get_num_sms_for_selection(
+            out.device.index, _get_device_arch() if _arch is None else _arch
+        )
+        for kb in (16, 32, 64):
+            if row_tiles * (head_dim // kb) <= num_sms:
+                # 256 threads x 4 columns each / (8 rows x kb columns) = 128 // kb groups
+                k_block_size, split_groups = kb, 128 // kb
+                break
+        use_pdl = True
 
     # Create combine kernel configuration
     dtype = torch2cute_dtype_map[out.dtype]
@@ -4580,6 +4872,8 @@ def _flash_attn_fwd_combine(
         num_splits_dynamic_ptr is not None,
         semaphore_to_reset is not None,
         output_quant_key,
+        split_groups,
+        use_pdl,
     )
     if _needs_compile(_flash_attn_fwd_combine.compile_cache, compile_key):
         _flash_attn_fwd_combine.compile_cache[compile_key] = _compile_fwd_combine(

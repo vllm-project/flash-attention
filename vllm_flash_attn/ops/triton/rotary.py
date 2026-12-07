@@ -173,9 +173,14 @@ def apply_rotary(
     assert (
         cos.dtype == sin.dtype
     ), f"cos and sin must have the same dtype, got {cos.dtype} and {sin.dtype}"
-    assert (
-        x.dtype == cos.dtype
-    ), f"Input and cos/sin must have the same dtype, got {x.dtype} and {cos.dtype}"
+    # The kernel computes in fp32, so fp32 cos/sin can be used with an
+    # fp16/bf16 input without losing angle precision.
+    assert x.dtype == cos.dtype or (
+        cos.dtype == torch.float32 and x.dtype in (torch.float16, torch.bfloat16)
+    ), (
+        "cos/sin must have the same dtype as the input, or be float32 with a "
+        f"float16/bfloat16 input, got {x.dtype} and {cos.dtype}"
+    )
 
     cos, sin = cos.contiguous(), sin.contiguous()
     if isinstance(seqlen_offsets, torch.Tensor):

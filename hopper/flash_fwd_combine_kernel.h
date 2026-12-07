@@ -670,15 +670,23 @@ public:
 
             #pragma unroll
             for (int m = 0; m < size<1>(tOrOpartial); ++m) {
+                int const max_valid_m = sMaxValidSplit[get<0>(tOcO(_0{}, m, _0{}))];
                 if (tObidh(m) >= 0 && scale(m) > 0.f) {
                     #pragma unroll
                     for (int k = 0; k < size<2>(tOrOpartial); ++k) {
                         if (Is_even_K || tOpO(k)) {
                             Tensor rOpartial = make_tensor_like<float>(tOrOpartial(_, m, k));
                             flash::convert_type_out(tOrOpartial(_, m, k), rOpartial);
-                            #pragma unroll
-                            for (int i = 0; i < size<0>(tOrOpartial); ++i) {
-                                tOrO(i, m, k) += scale(m) * rOpartial[i];
+                            if (max_valid_m == 0 && s == 0) {
+                                #pragma unroll
+                                for (int i = 0; i < size<0>(tOrOpartial); ++i) {
+                                    tOrO(i, m, k) = rOpartial[i];
+                                }
+                            } else {
+                                #pragma unroll
+                                for (int i = 0; i < size<0>(tOrOpartial); ++i) {
+                                    tOrO(i, m, k) += scale(m) * rOpartial[i];
+                                }
                             }
                         }
                     }

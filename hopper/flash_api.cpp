@@ -464,6 +464,8 @@ void run_mha_fwd_combine(Flash_fwd_params &params, cudaStream_t stream, bool ena
 inline bool get_pagedkv_tma(Flash_fwd_params const& params) {
     // disable for local since we move k_ptr to start of sliding window by m_block
     if (params.arch < 90 || !params.page_table || params.leftpad_k || params.knew_ptr || params.is_local) { return false; }
+    // Under fixed_split_size, force PagedKVNonTMA so prefill (seqlen_q > kBlockM) and decode (seqlen_q == 1) hit identical kernels.
+    if (params.fixed_split_size > 0) { return false; }
     // This needs to match the kernel configs
     auto kBlockMN_kernel_args_sm90 = tile_size_fwd_sm90(params.d_rounded, params.dv_rounded, params.is_causal, params.is_local, params.is_e4m3 ? 1 : 2 /*element_size*/, false /*v_colmajor*/, false /*paged_kv_non_TMA*/, params.softcap > 0.f, use_one_mma_wg(params));
     int const kBlockM = std::get<0>(kBlockMN_kernel_args_sm90);
@@ -474,9 +476,9 @@ inline bool get_pagedkv_tma(Flash_fwd_params const& params) {
 }
 
 inline bool get_pack_gqa(Flash_fwd_params const& params) {
-    // Always enable PackGQA for Sm8x or PagedKVNonTMA or Split to reduce compilation and binary size.
+    // Always enable PackGQA for Sm8x or PagedKVNonTMA or Split or fixed_split_size to keep prefill & decode kernels identical.
     // Has little effect on speed.
-    if (params.arch < 90 || (params.page_table && !params.pagedkv_tma) || params.num_splits > 1) { return true; }
+    if (params.arch < 90 || (params.page_table && !params.pagedkv_tma) || params.num_splits > 1 || params.fixed_split_size > 0) { return true; }
     #ifdef FLASHATTENTION_DISABLE_PACKGQA
     return false;
     #else
@@ -604,9 +606,11 @@ mha_fwd_get_scheduler_metadata(
         bool has_softcap,
         int num_splits,
         std::optional<bool> pack_gqa_,
-        int const sm_margin
+        int const sm_margin,
+        int fixed_split_size = 0
         ) {
 
+    STD_TORCH_CHECK(fixed_split_size >= 0, "fixed_split_size must be non-negative");
     STD_TORCH_CHECK(qkv_dtype == ScalarType::Half || qkv_dtype == ScalarType::BFloat16 || qkv_dtype == ScalarType::Float8_e4m3fn,
                 "FlashAttention only supports fp16, bf16, and fp8_e4m3 data type");
     STD_TORCH_CHECK(num_heads % num_heads_k == 0, "Number of heads in key/value must divide number of heads in query");
@@ -638,7 +642,7 @@ mha_fwd_get_scheduler_metadata(
     if (window_size_left >= max_seqlen_k - 1) { window_size_left = -1; }
     if (window_size_right >= max_seqlen_q - 1) { window_size_right = -1; }
     // causal=true is the same as causal=false in this case
-    if (max_seqlen_q == 1 && window_size_left == -1 && window_size_right == -1) {
+    if (fixed_split_size == 0 && max_seqlen_q == 1 && window_size_left == -1 && window_size_right == -1) {
         // Special case of hdim 128 where we want causal to have kBlockN=128, better for pagedKV and TMA
         if ((headdim <= 64 || headdim > 128) || !page_size.has_value()) {
             is_causal = false;
@@ -664,8 +668,25 @@ mha_fwd_get_scheduler_metadata(
     // set to use in split heuristic
     params.num_splits_dynamic_ptr = reinterpret_cast<int*>(1);
 
+    params.fixed_split_size = fixed_split_size;
+    if (fixed_split_size > 0) {
+        STD_TORCH_CHECK(params.arch >= 90, "fixed_split_size is only supported on Hopper (SM90+)");
+    }
     params.pagedkv_tma = get_pagedkv_tma(params);
-    params.num_splits = num_splits <= 0 ? get_num_splits(params) : num_splits;
+    if (fixed_split_size > 0) {
+        auto kBlockMN_sm90 = tile_size_fwd_sm90(params.d_rounded, params.dv_rounded, params.is_causal, params.is_local, params.is_e4m3 ? 1 : 2 /*element_size*/, false /*v_colmajor*/, params.page_table && !params.pagedkv_tma, params.softcap > 0.f, use_one_mma_wg(params));
+        int const kBlockN_fixed = std::get<1>(kBlockMN_sm90);
+        int const split_size_blocks = (fixed_split_size + kBlockN_fixed - 1) / kBlockN_fixed;
+        int const max_n_blocks = (max_seqlen_k + kBlockN_fixed - 1) / kBlockN_fixed;
+        int const needed_splits = max_n_blocks > 0 ? (max_n_blocks + split_size_blocks - 1) / split_size_blocks : 1;
+        params.num_splits = num_splits <= 0 ? needed_splits : std::max(num_splits, needed_splits);
+        STD_TORCH_CHECK(params.num_splits <= 256,
+                        "fixed_split_size produces num_splits > 256, which exceeds FA3 combine limit");
+        STD_TORCH_CHECK(params.b <= PREPARE_VARLEN_MAX_BATCHES_1CTA || params.num_splits <= 1,
+                        "fixed_split_size > 0 with num_splits > 1 requires batch_size <= PREPARE_VARLEN_MAX_BATCHES_1CTA");
+    } else {
+        params.num_splits = num_splits <= 0 ? get_num_splits(params) : num_splits;
+    }
     params.pack_gqa = pack_gqa_.has_value() ? pack_gqa_.value() : get_pack_gqa(params);
     // Always enable PackGQA for Split
     params.pack_gqa |= params.num_splits > 1;
@@ -718,8 +739,9 @@ mha_fwd_get_scheduler_metadata(
         auto kBlockMN_kernel_args_sm8x = tile_size_fwd_sm8x(params.arch == 86 || params.arch == 89, params.d_rounded, params.dv_rounded, params.is_causal, params.is_local, params.is_e4m3 ? 1 : 2 /*element_size*/, params.page_table, is_varlen && params.num_splits > 1, params.softcap > 0.f, params.knew_ptr);
         int const kBlockM = params.arch >= 90 ? std::get<0>(kBlockMN_kernel_args_sm90) : std::get<0>(kBlockMN_kernel_args_sm8x);
         int const kBlockN = params.arch >= 90 ? std::get<1>(kBlockMN_kernel_args_sm90) : std::get<1>(kBlockMN_kernel_args_sm8x);
+        int const final_split_size_blocks = fixed_split_size > 0 ? (fixed_split_size + kBlockN - 1) / kBlockN : 0;
         auto stream = get_current_cuda_stream(seqused_k.get_device_index());
-        prepare_varlen_num_blocks(params, stream, params.pack_gqa, kBlockM, kBlockN, false /*enable_pdl*/);
+        prepare_varlen_num_blocks(params, stream, params.pack_gqa, kBlockM, kBlockN, false /*enable_pdl*/, final_split_size_blocks);
         CHECK_CUDA_KERNEL_LAUNCH();
     }
     return tile_count_semaphore;
@@ -771,9 +793,13 @@ mha_fwd(Tensor &q,   // (b, s_q, h, d) or (total_q, h, d) if there is cu_seqlens
         const std::optional<Tensor> &s_aux_, // (h)
         int const cp_world_size,  // context parallelism (cp) world size
         int const cp_rank,         // cp rank
-        const std::optional<Tensor> &cp_tot_seqused_k_ // b. total seqused_k in cp world
+        const std::optional<Tensor> &cp_tot_seqused_k_, // b. total seqused_k in cp world
+        const std::optional<Tensor> &out_accum_,
+        const std::optional<Tensor> &softmax_lse_accum_,
+        int fixed_split_size = 0
         ) {
 
+    STD_TORCH_CHECK(fixed_split_size >= 0, "fixed_split_size must be non-negative");
     auto dprops = get_device_prop();
     bool is_sm8x = dprops->major >= 8;
     STD_TORCH_CHECK(is_sm8x, "FlashAttention only supports Ampere GPUs or newer.");
@@ -865,7 +891,7 @@ mha_fwd(Tensor &q,   // (b, s_q, h, d) or (total_q, h, d) if there is cu_seqlens
     if (window_size_left >= seqlen_k - 1) { window_size_left = -1; }
     if (window_size_right >= seqlen_q - 1) { window_size_right = -1; }
     // causal=true is the same as causal=false in this case
-    if (seqlen_q == 1 && window_size_left == -1 && window_size_right == -1) {
+    if (fixed_split_size == 0 && seqlen_q == 1 && window_size_left == -1 && window_size_right == -1) {
         // Special case of hdim 128 where we want causal to have kBlockN=128, better for pagedKV and TMA
         if ((head_size <= 64 || head_size > 128) || !paged_KV) {
             is_causal = false;
@@ -1055,8 +1081,25 @@ mha_fwd(Tensor &q,   // (b, s_q, h, d) or (total_q, h, d) if there is cu_seqlens
     // Temporarily set num_splits_dynamic_ptr to 1 since get_num_splits checks it
     params.num_splits_dynamic_ptr = !use_prepare_varlen ? nullptr : reinterpret_cast<int*>(1);
 
+    params.fixed_split_size = fixed_split_size;
+    if (fixed_split_size > 0) {
+        STD_TORCH_CHECK(params.arch >= 90, "fixed_split_size is only supported on Hopper (SM90+)");
+    }
     params.pagedkv_tma = get_pagedkv_tma(params);
-    params.num_splits = num_splits <= 0 ? get_num_splits(params) : num_splits;
+    if (fixed_split_size > 0) {
+        auto kBlockMN_sm90 = tile_size_fwd_sm90(params.d_rounded, params.dv_rounded, params.is_causal, params.is_local, params.is_e4m3 ? 1 : 2 /*element_size*/, false /*v_colmajor*/, params.page_table && !params.pagedkv_tma, params.softcap > 0.f, use_one_mma_wg(params));
+        int const kBlockN_fixed = std::get<1>(kBlockMN_sm90);
+        int const split_size_blocks = (fixed_split_size + kBlockN_fixed - 1) / kBlockN_fixed;
+        int const max_n_blocks = (seqlen_k + kBlockN_fixed - 1) / kBlockN_fixed;
+        int const needed_splits = max_n_blocks > 0 ? (max_n_blocks + split_size_blocks - 1) / split_size_blocks : 1;
+        params.num_splits = num_splits <= 0 ? needed_splits : std::max(num_splits, needed_splits);
+        STD_TORCH_CHECK(params.num_splits <= 256,
+                        "fixed_split_size produces num_splits > 256, which exceeds FA3 combine limit");
+        STD_TORCH_CHECK(params.b <= PREPARE_VARLEN_MAX_BATCHES_1CTA || params.num_splits <= 1,
+                        "fixed_split_size > 0 with num_splits > 1 requires batch_size <= PREPARE_VARLEN_MAX_BATCHES_1CTA");
+    } else {
+        params.num_splits = num_splits <= 0 ? get_num_splits(params) : num_splits;
+    }
     // printf("Num splits = %d.\n", params.num_splits);
     params.pack_gqa = pack_gqa_.has_value() ? pack_gqa_.value() : get_pack_gqa(params);
     // Always enable PackGQA for Split
@@ -1066,8 +1109,12 @@ mha_fwd(Tensor &q,   // (b, s_q, h, d) or (total_q, h, d) if there is cu_seqlens
     #endif
 
     bool const use_dynamic_split = use_prepare_varlen && params.b <= PREPARE_VARLEN_MAX_BATCHES_1CTA && params.num_splits > 1;
-    // disable split for varlen and >992 batches for now
-    if (use_prepare_varlen && params.b > PREPARE_VARLEN_MAX_BATCHES_1CTA) { params.num_splits = 1; }
+    // disable split for varlen and >992 batches for now (error instead of silent fallback when fixed_split_size requires split)
+    if (use_prepare_varlen && params.b > PREPARE_VARLEN_MAX_BATCHES_1CTA) {
+        STD_TORCH_CHECK(fixed_split_size == 0 || params.num_splits <= 1,
+                        "fixed_split_size > 0 with num_splits > 1 is not supported for batch_size > PREPARE_VARLEN_MAX_BATCHES_1CTA");
+        params.num_splits = 1;
+    }
 
     // This needs to be set after get_num_splits
     Tensor tile_count_semaphore;  // Contains the semaphore and optionally num_splits_dynamic
@@ -1188,6 +1235,12 @@ mha_fwd(Tensor &q,   // (b, s_q, h, d) or (total_q, h, d) if there is cu_seqlens
 
     Tensor out_accum, softmax_lse_accum;
     auto outaccum_type = ScalarType::Float;
+    STD_TORCH_CHECK(out_accum_.has_value() == softmax_lse_accum_.has_value(),
+                    "Provide both split accumulators together");
+    if (out_accum_.has_value()) {
+        STD_TORCH_CHECK(is_varlen_q && params.num_splits > 1,
+                        "External split accumulators require varlen split attention");
+    }
     if (params.num_splits > 1) {
         STD_TORCH_CHECK(params.num_splits <= 256, "num_splits > 256 not supported");
         if (!is_varlen_q) {
@@ -1195,6 +1248,23 @@ mha_fwd(Tensor &q,   // (b, s_q, h, d) or (total_q, h, d) if there is cu_seqlens
             softmax_lse_accum = torch::stable::new_empty(q, {params.num_splits, batch_size, num_heads, seqlen_q}, ScalarType::Float);
             params.oaccum_batch_stride = out_accum.stride(1);
             params.lseaccum_batch_stride = softmax_lse_accum.stride(1);
+        } else if (out_accum_.has_value()) {
+            out_accum = out_accum_.value();
+            softmax_lse_accum = softmax_lse_accum_.value();
+            CHECK_DEVICE(out_accum);
+            CHECK_DEVICE(softmax_lse_accum);
+            CHECK_CONTIGUOUS(out_accum);
+            CHECK_CONTIGUOUS(softmax_lse_accum);
+            STD_TORCH_CHECK(out_accum.scalar_type() == ScalarType::Float
+                            && softmax_lse_accum.scalar_type() == ScalarType::Float
+                            && out_accum.get_device_index() == q.get_device_index()
+                            && softmax_lse_accum.get_device_index() == q.get_device_index(),
+                            "Split accumulators must be FP32 on the query device");
+            STD_TORCH_CHECK(out_accum.dim() == 4 && out_accum.size(2) >= total_q,
+                            "Split accumulators must fit all query tokens");
+            const int64_t token_capacity = out_accum.size(2);
+            CHECK_SHAPE(out_accum, params.num_splits, num_heads, token_capacity, head_size_v);
+            CHECK_SHAPE(softmax_lse_accum, params.num_splits, num_heads, token_capacity);
         } else {
             out_accum = torch::stable::new_empty(q, {params.num_splits, num_heads, total_q, head_size_v}, outaccum_type);
             softmax_lse_accum = torch::stable::new_empty(q, {params.num_splits, num_heads, total_q}, ScalarType::Float);

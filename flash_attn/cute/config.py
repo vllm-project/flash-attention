@@ -1452,6 +1452,9 @@ def select_fwd_config(inputs: FwdHeuristicInputs) -> FwdConfig:
     num_n_blocks = ceil_div(seqlen_k_loaded, tile_n)
     if inputs.requested_num_splits is not None:
         num_splits = max(1, inputs.requested_num_splits)
+    elif device_capacity == 9 and inputs.use_block_sparsity and inputs.page_size is not None:
+        # Automatic selection keeps paged sparse attention on its unsplit path.
+        num_splits = 1
     elif device_capacity not in (9, 10, 11):
         # Only SM90/SM100/SM110 implement SplitKV.
         num_splits = 1
@@ -1754,6 +1757,13 @@ def validate_fwd_config(config: FwdConfig, inputs: FwdHeuristicInputs) -> None:
                 raise ValueError("SM120 forward does not support paged KV or block sparsity")
         neutral = _FWD_SM100_ONLY_NEUTRAL_FIELDS
         if capacity == 9:
+            if inputs.use_block_sparsity and config.num_splits > 1:
+                if inputs.page_size is not None:
+                    raise ValueError("SM90 block-sparse SplitKV requires contiguous KV")
+                if inputs.seqlen_k_per_split is not None:
+                    raise ValueError(
+                        "SM90 block-sparse SplitKV does not support seqlen_k_per_split"
+                    )
             # SM90 implements SplitKV with a fixed split count.
             neutral = {k: v for k, v in neutral.items() if k != "num_splits"}
         mismatched = [name for name, value in neutral.items() if getattr(config, name) != value]

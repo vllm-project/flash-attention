@@ -267,6 +267,42 @@ def sparse_tensor_m_block(
 
 
 @cute.jit
+def get_sm90_sparse_lists(
+    blocksparse_tensors: BlockSparseTensors,
+    batch_idx,
+    head_idx,
+    m_block,
+    seqlen_info: SeqlenInfoQK,
+    qhead_per_kvhead: cutlass.Constexpr[int],
+    q_subtile_factor: cutlass.Constexpr[int],
+    split_idx: Optional[Int32],
+    num_splits: Int32,
+):
+    m_block_sparse = sparse_tensor_m_block(m_block, qhead_per_kvhead, q_subtile_factor)
+    mask_count, mask_indices, full_count, full_indices = get_curr_blocksparse_tensors(
+        batch_idx, head_idx, m_block_sparse, blocksparse_tensors, seqlen_info
+    )
+    if const_expr(full_indices is None):
+        # Give the staged full-list loop a tensor even when the optional list is absent.
+        # Its count is zero, so the loop never reads this placeholder.
+        full_indices = mask_indices
+
+    if const_expr(split_idx is not None):
+        # Intersect the split's span of [masked, full] with each list. Offset
+        # the views so the existing reverse loops and overlap handoff use local endpoints.
+        begin, end = split_block_range(mask_count + full_count, split_idx, num_splits)
+        mask_begin = cutlass.min(begin, mask_count)
+        mask_end = cutlass.min(end, mask_count)
+        full_begin = cutlass.max(begin - mask_count, 0)
+        full_end = cutlass.max(end - mask_count, 0)
+        mask_indices = cute.domain_offset(mask_begin, mask_indices)
+        full_indices = cute.domain_offset(full_begin, full_indices)
+        mask_count = mask_end - mask_begin
+        full_count = full_end - full_begin
+    return mask_count, mask_indices, full_count, full_indices
+
+
+@cute.jit
 def produce_block_sparse_loads(
     blocksparse_tensors: BlockSparseTensors,
     batch_idx,
@@ -282,6 +318,8 @@ def produce_block_sparse_loads(
     qhead_per_kvhead: cutlass.Constexpr[int] = 1,
     q_subtile_factor: cutlass.Constexpr[int] = 1,
     kv_subtile_factor: cutlass.Constexpr[int] = 1,
+    split_idx: Optional[Int32] = None,
+    num_splits: Int32 = Int32(1),
 ):
     """Iterate over the mask and full block lists for a single tile.
 
@@ -303,20 +341,21 @@ def produce_block_sparse_loads(
     assert kv_subtile_factor == 1, (
         "Coarse KV blocks (kv_subtile_factor > 1) are not supported on the SM90 forward path yet."
     )
-    m_block_sparse = sparse_tensor_m_block(m_block, qhead_per_kvhead, q_subtile_factor)
-
     (
         curr_mask_block_cnt,
         curr_mask_block_idx,
         curr_full_block_cnt,
         curr_full_block_idx,
-    ) = get_curr_blocksparse_tensors(
+    ) = get_sm90_sparse_lists(
+        blocksparse_tensors,
         batch_idx,
         head_idx,
-        m_block_sparse,
-        blocksparse_tensors,
+        m_block,
         seqlen_info,
-        kv_subtile_factor,
+        qhead_per_kvhead,
+        q_subtile_factor,
+        split_idx,
+        num_splits,
     )
 
     mask_empty = curr_mask_block_cnt == 0
@@ -449,6 +488,8 @@ def consume_block_sparse_loads(
     warp_scheduler_barrier_arrive: Callable,
     qhead_per_kvhead: cutlass.Constexpr[int] = 1,
     q_subtile_factor: cutlass.Constexpr[int] = 1,
+    split_idx: Optional[Int32] = None,
+    num_splits: Int32 = Int32(1),
 ):
     """Consume the mask and full block lists for a single tile on the consumer side.
 
@@ -459,19 +500,21 @@ def consume_block_sparse_loads(
         qhead_per_kvhead: Pack-GQA factor. When > 1, m_block is in packed space and
             must be converted to unpacked for sparse tensor indexing.
     """
-    m_block_sparse = sparse_tensor_m_block(m_block, qhead_per_kvhead, q_subtile_factor)
-
     (
         curr_mask_block_cnt,
         curr_mask_block_idx,
         curr_full_block_cnt,
         curr_full_block_idx,
-    ) = get_curr_blocksparse_tensors(
+    ) = get_sm90_sparse_lists(
+        blocksparse_tensors,
         batch_idx,
         head_idx,
-        m_block_sparse,
-        blocksparse_tensors,
+        m_block,
         seqlen_info,
+        qhead_per_kvhead,
+        q_subtile_factor,
+        split_idx,
+        num_splits,
     )
 
     processed_any = curr_mask_block_cnt + curr_full_block_cnt > 0

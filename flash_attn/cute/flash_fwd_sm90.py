@@ -5528,9 +5528,17 @@ class FlashAttentionForwardSm90Fp8KV(FlashAttentionForwardSm90):
             else:
                 final_scale = self._finalize_with_sink(softmax, v_descale, sink_val)
             if is_empty:
-                # O = 0 and no weight in the SplitKV combine.
+                # O = 0. Without a sink the tile has no weight in the SplitKV combine. With one,
+                # the sink is the only softmax entry, so LSE = sink: split 0 keeps it, later
+                # splits have zero weight (their sink_val is -inf, see _load_sink).
                 final_scale.fill(0.0)
-                softmax.row_sum.fill(-Float32.inf)
+                if const_expr(learnable_sink is None):
+                    softmax.row_sum.fill(-Float32.inf)
+                else:
+                    for r in cutlass.range_constexpr(cute.size(softmax.row_sum)):
+                        softmax.row_sum[r] = (
+                            sink_val if not isinstance(sink_val, cute.Tensor) else sink_val[r]
+                        )
             tSsFinalScale = self._row_view(thr_mma_qk, sFinalScale)
             tSsLSE = self._row_view(thr_mma_qk, sLSE)
             # One writer per row: the thread holding its column 0.
@@ -5567,7 +5575,8 @@ class FlashAttentionForwardSm90Fp8KV(FlashAttentionForwardSm90):
             if sink_log2 > Float32(0.0):
                 o_scale = cute.math.exp2(-sink_log2, fastmath=True)
                 row_sum[r] = row_sum[r] * o_scale + Float32(1.0)
-                row_max_scaled = row_max_scaled + sink_log2
+                # Not row_max_scaled + sink_log2: that cancels in FP32 when the two are far apart.
+                row_max_scaled = sink_val_cur * LOG2_E
             else:
                 row_sum[r] += cute.math.exp2(sink_log2, fastmath=True)
             # if row_sum is zero or nan, set acc_O_mn_row to 1.0

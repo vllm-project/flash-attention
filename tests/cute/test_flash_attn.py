@@ -3882,40 +3882,53 @@ def test_flash_attn_kvcache_fp8_mma_learnable_sink_gqa_sm90(num_splits):
 
 
 @pytest.mark.skipif(not IS_SM90, reason="FP8-KV Tensor Core forward is SM90-only")
-@pytest.mark.parametrize("sink", [0.0, 5.5, 60.0, 88.0, 89.0, 90.0, 93.0, 120.0])
-@pytest.mark.parametrize("nheads", [1, 2])
+@pytest.mark.parametrize(
+    "case,sink,nheads,num_splits",
+    [("lazy_max", s, h, 1) for s in (0.0, 5.5, 60.0, 88.0, 89.0, 90.0, 93.0, 120.0)
+     for h in (1, 2)]
+    + [("empty_kv", 2.0, 2, n) for n in (1, 3)]
+    + [("far_above", 1.0, 1, n) for n in (1, 3)],
+)
 @maybe_fake_tensor_mode(USE_FAKE_TENSOR)
-def test_flash_attn_varlen_fp8_kv_sink_above_lazy_row_max_sm90(sink, nheads):
-    """A large sink logit with a stale reference row max must not overflow.
+def test_flash_attn_varlen_fp8_kv_sink_lse_sm90(case, sink, nheads, num_splits):
+    """Sink LSE edge cases, checked against an FP32 reference with the sink as one more logit.
 
-    The KV blocks run last to first: block 1 has logits 0, block 0 has logits 5. Since 5 is
-    below the lazy-max threshold, the reference max stays at 0, so exp(sink) relative to it
+    lazy_max: the KV blocks run last to first: block 1 has logits 0, block 0 has logits 5. Since 5
+    is below the lazy-max threshold, the reference max stays at 0, so exp(sink) relative to it
     overflows FP32 for sink > 88.7.
+    empty_kv: sequence 0 has no keys (O = 0, LSE = sink) next to a sequence with one block.
+    far_above: Q = 448, K = -448 give logits of about -1e8, far below the sink.
     """
     d, page_size, seqlen_k = 512, 64, 128
-    q = torch.zeros(1, nheads, d, device="cuda", dtype=torch.float16)
-    q[..., 0] = 1.0
+    seqused = [0, page_size] if case == "empty_kv" else [seqlen_k]
+    batch = len(seqused)
+    q = torch.zeros(batch, nheads, d, device="cuda", dtype=torch.float16)
     k = torch.zeros(seqlen_k, 1, d, device="cuda")
-    k[:page_size, :, 0] = 5.0
     v = torch.full((seqlen_k, 1, d), -2.0, device="cuda")
     v[:page_size] = 1.0
+    if case == "far_above":
+        q.fill_(448.0)
+        k.fill_(-448.0)
+    else:
+        q[..., 0] = 1.0
+        k[:page_size, :, 0] = 5.0
     k_fp8 = k.to(torch.float8_e4m3fn).view(2, page_size, 1, d)
     v_fp8 = v.to(torch.float8_e4m3fn).view(2, page_size, 1, d)
     sinks = torch.tensor([sink, sink - 3.0][:nheads], device="cuda", dtype=torch.float32)
-    ones = torch.ones(1, 1, device="cuda", dtype=torch.float32)
+    ones = torch.ones(batch, 1, device="cuda", dtype=torch.float32)  # (batch, nheads_kv)
     out, lse, *_ = _flash_attn_fwd(
         q=q,
         k=k_fp8,
         v=v_fp8,
-        cu_seqlens_q=torch.tensor([0, 1], device="cuda", dtype=torch.int32),
+        cu_seqlens_q=torch.arange(batch + 1, device="cuda", dtype=torch.int32),
         max_seqlen_q=1,
-        seqused_k=torch.tensor([seqlen_k], device="cuda", dtype=torch.int32),
-        max_seqlen_k=seqlen_k,
-        page_table=torch.tensor([[0, 1]], device="cuda", dtype=torch.int32),
+        seqused_k=torch.tensor(seqused, device="cuda", dtype=torch.int32),
+        max_seqlen_k=max(seqused),
+        page_table=torch.tensor([[0, 1]] * batch, device="cuda", dtype=torch.int32),
         softmax_scale=1.0,
         causal=True,
         learnable_sink=sinks,
-        num_splits=1,
+        num_splits=num_splits,
         k_descale=ones,
         v_descale=ones,
         fp8_kv_dequant=True,
@@ -3923,15 +3936,15 @@ def test_flash_attn_varlen_fp8_kv_sink_above_lazy_row_max_sm90(sink, nheads):
     )
     if is_fake_mode():
         return
-    # FP32 reference with the sink as one more logit.
-    scores = (q.float() @ k[:, 0].T).squeeze(0)  # (nheads, seqlen_k)
-    scores_sink = torch.cat([scores, sinks[:, None]], dim=-1)
-    probs = torch.softmax(scores_sink, dim=-1)[:, :-1]
-    out_ref = (probs @ v[:, 0]).unsqueeze(0)
-    lse_ref = torch.logsumexp(scores_sink, dim=-1)[:, None]
-    assert torch.isfinite(lse).all() and torch.isfinite(out).all()
-    torch.testing.assert_close(lse, lse_ref, atol=2e-3, rtol=0)
-    torch.testing.assert_close(out.float(), out_ref, atol=1e-2, rtol=1e-2)
+    # FP32 reference with the sink as one more logit; an empty sequence keeps only the sink.
+    for b, n in enumerate(seqused):
+        scores = q[b].float() @ k[:n, 0].T  # (nheads, n)
+        scores_sink = torch.cat([scores, sinks[:, None]], dim=-1)
+        probs = torch.softmax(scores_sink, dim=-1)[:, :-1]
+        assert torch.isfinite(lse[:, b]).all() and torch.isfinite(out[b]).all()
+        lse_ref = torch.logsumexp(scores_sink, dim=-1)
+        torch.testing.assert_close(lse[:, b], lse_ref, atol=2e-3, rtol=0)
+        torch.testing.assert_close(out[b].float(), probs @ v[:n, 0], atol=1e-2, rtol=1e-2)
 
 
 @pytest.mark.skipif(not IS_SM90, reason="FP8-KV Tensor Core forward is SM90-only")

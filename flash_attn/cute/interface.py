@@ -4783,6 +4783,14 @@ HD512_COMBINE_STANDARD_MAX_SPLITS = 8  # up to this many splits: standard combin
 HD512_COMBINE_TWO_WAVES_MIN_SPLITS = 100
 
 
+def _hd512_combine_split_class(num_splits: int) -> int:
+    """Split-count class of _hd512_combine_config: 0 for the standard combine, else the CTA waves
+    (1 or 2) the split-group combine may use. Equal class and row tiles give the same combine."""
+    if num_splits <= HD512_COMBINE_STANDARD_MAX_SPLITS:
+        return 0
+    return 2 if num_splits >= HD512_COMBINE_TWO_WAVES_MIN_SPLITS else 1
+
+
 def _hd512_combine_config(
     num_splits: int, row_tiles: int, num_sms: int, head_dim: int = 512
 ) -> Tuple[int, int]:
@@ -4793,9 +4801,10 @@ def _hd512_combine_config(
     row_tiles * head_dim / k_block_size CTAs fit in one wave, or in two waves from
     HD512_COMBINE_TWO_WAVES_MIN_SPLITS splits. No fitting width: the standard combine.
     """
-    if num_splits <= HD512_COMBINE_STANDARD_MAX_SPLITS:
+    split_class = _hd512_combine_split_class(num_splits)
+    if split_class == 0:
         return 128, 0
-    max_ctas = num_sms * (2 if num_splits >= HD512_COMBINE_TWO_WAVES_MIN_SPLITS else 1)
+    max_ctas = num_sms * split_class
     for kb in (16, 32, 64):
         if row_tiles * (head_dim // kb) <= max_ctas:
             # 256 threads x 4 columns each / (8 rows x kb columns) = 128 // kb groups. A

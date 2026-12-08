@@ -1,7 +1,7 @@
 # Copyright (c) 2025, Tri Dao.
 
 import os
-from typing import Tuple
+from typing import Optional, Tuple
 from functools import lru_cache
 
 import torch
@@ -48,6 +48,21 @@ def get_device_capacity(device: torch.device = None) -> Tuple[int, int]:
 def _get_device_arch_and_num_sms(device_index: int) -> tuple[int, int]:
     properties = torch.cuda.get_device_properties(device_index)
     return properties.major * 10 + properties.minor, properties.multi_processor_count
+
+
+@lru_cache
+def _get_device_l2_cache_bytes(device_index: int) -> int:
+    return torch.cuda.get_device_properties(device_index).L2_cache_size
+
+
+def get_l2_cache_bytes(device_index: int, arch: int) -> Optional[int]:
+    """Return the L2 cache size of the matching local GPU, or None when it is unknown, as when
+    cross-compiling without a matching local GPU."""
+    if torch.cuda.is_available():
+        device_arch, _ = _get_device_arch_and_num_sms(device_index)
+        if device_arch == arch:
+            return _get_device_l2_cache_bytes(device_index)
+    return None
 
 
 def get_num_sms_for_selection(device_index: int, arch: int) -> int:

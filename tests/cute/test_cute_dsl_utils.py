@@ -20,8 +20,10 @@ if "flash_attn" not in sys.modules:
     package.__path__ = [str(Path(__file__).resolve().parents[2] / "flash_attn")]
     sys.modules["flash_attn"] = package
 
+from flash_attn.cute import cute_dsl_utils
 from flash_attn.cute.cute_dsl_utils import (
     get_aux_tensor_metadata,
+    get_l2_cache_bytes,
     get_num_sms_for_selection,
     maybe_contiguous,
     to_cute_aux_tensor,
@@ -66,6 +68,18 @@ def test_fake_target_num_sms(monkeypatch):
     monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
     with pytest.raises(RuntimeError, match="FLASH_ATTENTION_NUM_SMS"):
         get_num_sms_for_selection(0, 103)
+
+
+def test_l2_cache_bytes_unknown_without_matching_gpu(monkeypatch):
+    """Cross-compilation has no L2 size without a matching local GPU, even with
+    FLASH_ATTENTION_NUM_SMS set, so L2 heuristics fall back to their defaults."""
+    monkeypatch.setenv("FLASH_ATTENTION_NUM_SMS", "132")
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    assert get_l2_cache_bytes(0, 90) is None
+
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(cute_dsl_utils, "_get_device_arch_and_num_sms", lambda index: (100, 148))
+    assert get_l2_cache_bytes(0, 90) is None
 
 
 def test_layout_validation_uses_pointer_and_rejects_broadcast_output():

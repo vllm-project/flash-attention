@@ -528,10 +528,29 @@ def sm90_mma_warp_groups(tile_m: int, head_dim: int, head_dim_v: int) -> int:
     return tile_m // 64 * (2 if max(head_dim, head_dim_v) > 256 else 1)
 
 
+# Keep in sync with the sm90_hd512 gate in interface.py.
+def sm90_hd512_paged_kv_tma(inputs: FwdHeuristicInputs, *, tile_m: int, tile_n: int) -> bool:
+    """Whether the SM90 head_dim 512 forward loads paged K/V with TMA at a page size that is a
+    multiple of tile_n (the interface makes the final choice)."""
+    return (
+        inputs.page_size is not None
+        and inputs.page_size % tile_n == 0
+        and inputs.head_dim == inputs.head_dim_v == 512
+        and tile_m == tile_n == 64
+        and inputs.dtype in ("torch.bfloat16", "torch.float16")
+        and not (inputs.has_score_mod or inputs.has_mask_mod or inputs.use_block_sparsity)
+        and not inputs.has_caller_scheduler_metadata
+        and inputs.requested_mma_pv_is_rs is not True
+        and inputs.requested_intra_wg_overlap is not False
+    )
+
+
 def select_sm90_registers(inputs: FwdHeuristicInputs, *, tile_m: int, tile_n: int) -> Sm90Registers:
     num_mma_warp_groups = sm90_mma_warp_groups(tile_m, inputs.head_dim, inputs.head_dim_v)
     tma_q = not (inputs.pack_gqa and tile_m % inputs.qhead_per_kvhead != 0)
-    tma_kv = inputs.page_size in (None, tile_n)
+    tma_kv = inputs.page_size in (None, tile_n) or sm90_hd512_paged_kv_tma(
+        inputs, tile_m=tile_m, tile_n=tile_n
+    )
     # A cp.async Q or KV producer needs more registers.
     if num_mma_warp_groups == 2 and not (tma_q and tma_kv):
         return Sm90Registers(mma=224, producer=40)

@@ -28,6 +28,7 @@ from .cute_dsl_utils import maybe_contiguous
 from .interface import (
     _compile_misses,
     _flash_attn_fwd,
+    _hd512_combine_split_class,
     combine_kernel_geometry,
     fwd_codegen_config,
 )
@@ -232,16 +233,17 @@ def _compile_barrier(
                 ) from error
 
 
-def compile_bucket(
-    config: FwdConfig, head_dim_v: int
-) -> tuple[FwdConfig, tuple[int, int, int] | None]:
+def compile_bucket(config: FwdConfig, head_dim_v: int) -> tuple[FwdConfig, tuple[int, ...] | None]:
     """Deduplicate exact split counts that share main and combine codegen.
 
-    Main kernels key on fwd_codegen_config; the combine kernel keys on its geometry.
+    Main kernels key on fwd_codegen_config; the combine kernel keys on its geometry, and at
+    head_dim 512 also on the split-count class that picks its width (_hd512_combine_config).
     """
-    combine = (
-        combine_kernel_geometry(head_dim_v, config.num_splits) if config.num_splits > 1 else None
-    )
+    combine = None
+    if config.num_splits > 1:
+        combine = combine_kernel_geometry(head_dim_v, config.num_splits)
+        if head_dim_v == 512:
+            combine = (*combine, _hd512_combine_split_class(config.num_splits))
     return fwd_codegen_config(config), combine
 
 

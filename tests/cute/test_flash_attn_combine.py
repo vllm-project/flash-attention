@@ -93,6 +93,49 @@ def test_combine_row_tiles_match_the_grid():
     assert interface._combine_row_tiles(varlen, cu_seqlens, None, 8, max_seqlen_q=1) == 32
 
 
+@pytest.mark.parametrize(
+    "num_splits,row_tiles,expected",
+    [
+        # Up to 8 splits: the standard combine, even with few row tiles.
+        (2, 1, (128, 0)),
+        (8, 16, (128, 0)),
+        # 9 to 99 splits: the narrowest width whose row_tiles * 512 / kb CTAs fit in one wave.
+        (16, 1, (16, 8)),
+        (16, 16, (64, 2)),
+        (33, 20, (128, 0)),
+        (66, 8, (32, 4)),
+        (66, 12, (64, 2)),
+        (66, 16, (64, 2)),
+        (99, 16, (64, 2)),
+        # 100 splits and more: up to two waves, at the same row tiles as above.
+        (100, 8, (16, 8)),
+        (128, 8, (16, 8)),
+        (128, 12, (32, 4)),
+        (100, 16, (32, 4)),
+        (128, 16, (32, 4)),
+        (128, 20, (64, 2)),
+        (128, 40, (128, 0)),  # 320 CTAs at kb 64 do not fit in two waves
+    ],
+)
+def test_hd512_combine_config(num_splits, row_tiles, expected):
+    kb, split_groups = interface._hd512_combine_config(num_splits, row_tiles, 132)
+    assert (kb, split_groups) == expected
+    # k_block_size < 128 always comes with split groups (the standard combine needs kb 128).
+    assert (kb, split_groups) == (128, 0) or kb * split_groups == 128
+
+
+def test_hd512_combine_config_never_standard_below_kb128():
+    for num_sms in (78, 132, 148):
+        for num_splits in range(2, 257):
+            for row_tiles in (1, 2, 3, 4, 5, 8, 12, 15, 16, 20, 33, 40, 64, 80, 300):
+                kb, split_groups = interface._hd512_combine_config(
+                    num_splits, row_tiles, num_sms
+                )
+                assert (kb, split_groups) == (128, 0) or (
+                    kb in (16, 32, 64) and kb * split_groups == 128
+                )
+
+
 def test_flash_attn_combine_batch_idx_keyword_compatibility(monkeypatch):
     captured_batch_indices = []
 

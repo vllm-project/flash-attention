@@ -1083,7 +1083,9 @@ class FlashAttentionForwardSm90(FlashAttentionForwardBase):
                 if blocksparse_tensors is not None
                 else None
             ),
-            # Don't need to pass in tile_mn because we won't access offset_padded
+            # Varlen block-sparse indexing uses the kernel's tile geometry.
+            tile_m=self.tile_m,
+            tile_n=self.tile_n,
         )
         # Decode with a direct (head, split, batch) grid: read the first tile's seqlens before
         # the barrier setup so their global-memory latency overlaps it.

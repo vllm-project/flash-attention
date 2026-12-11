@@ -67,6 +67,75 @@ def test_splitkv_forwards_explicit_arch(monkeypatch):
         _flash_attn_fwd(q, k, v, num_splits=2, _arch=100)
 
 
+def test_combine_row_tiles_match_the_grid():
+    """32 single-token sequences with one head need 32 row tiles of 8 rows, not 4."""
+    dense = torch.empty(64, 32, 1, 1, 512, device="meta")
+    assert interface._combine_row_tiles(dense, None, None, 8) == 32
+    varlen = torch.empty(64, 32, 1, 512, device="meta")
+    cu_seqlens = torch.empty(33, dtype=torch.int32, device="meta")
+    assert interface._combine_row_tiles(varlen, cu_seqlens, None, 8) == 32
+    # 10 rows in 2 sequences: the bound allows one partial tile per sequence.
+    varlen = torch.empty(64, 5, 2, 512, device="meta")
+    cu_seqlens = torch.empty(3, dtype=torch.int32, device="meta")
+    assert interface._combine_row_tiles(varlen, cu_seqlens, None, 8) == 3
+    # A host max_seqlen_q caps varlen at ceil(max_seqlen_q * heads / tile_m) tiles per sequence:
+    # 2 sequences of 4 tokens with 8 heads need 8 tiles, the bound allows 9.
+    varlen = torch.empty(64, 8, 8, 512, device="meta")
+    bound = interface._combine_row_tiles(varlen, cu_seqlens, None, 8)
+    assert bound == 9
+    capped = interface._combine_row_tiles(varlen, cu_seqlens, None, 8, max_seqlen_q=4)
+    assert capped == 8 and capped <= bound
+    # A max_seqlen_q above the actual lengths leaves the bound in place.
+    assert interface._combine_row_tiles(varlen, cu_seqlens, None, 8, max_seqlen_q=8) == bound
+    # The 32 single-token sequences keep 32 row tiles with max_seqlen_q given.
+    varlen = torch.empty(64, 32, 1, 512, device="meta")
+    cu_seqlens = torch.empty(33, dtype=torch.int32, device="meta")
+    assert interface._combine_row_tiles(varlen, cu_seqlens, None, 8, max_seqlen_q=1) == 32
+
+
+@pytest.mark.parametrize(
+    "num_splits,row_tiles,expected",
+    [
+        # Up to 8 splits: the standard combine, even with few row tiles.
+        (2, 1, (128, 0)),
+        (8, 16, (128, 0)),
+        # 9 to 99 splits: the narrowest width whose row_tiles * 512 / kb CTAs fit in one wave.
+        (16, 1, (16, 8)),
+        (16, 16, (64, 2)),
+        (33, 20, (128, 0)),
+        (66, 8, (32, 4)),
+        (66, 12, (64, 2)),
+        (66, 16, (64, 2)),
+        (99, 16, (64, 2)),
+        # 100 splits and more: up to two waves, at the same row tiles as above.
+        (100, 8, (16, 8)),
+        (128, 8, (16, 8)),
+        (128, 12, (32, 4)),
+        (100, 16, (32, 4)),
+        (128, 16, (32, 4)),
+        (128, 20, (64, 2)),
+        (128, 40, (128, 0)),  # 320 CTAs at kb 64 do not fit in two waves
+    ],
+)
+def test_hd512_combine_config(num_splits, row_tiles, expected):
+    kb, split_groups = interface._hd512_combine_config(num_splits, row_tiles, 132)
+    assert (kb, split_groups) == expected
+    # k_block_size < 128 always comes with split groups (the standard combine needs kb 128).
+    assert (kb, split_groups) == (128, 0) or kb * split_groups == 128
+
+
+def test_hd512_combine_config_never_standard_below_kb128():
+    for num_sms in (78, 132, 148):
+        for num_splits in range(2, 257):
+            for row_tiles in (1, 2, 3, 4, 5, 8, 12, 15, 16, 20, 33, 40, 64, 80, 300):
+                kb, split_groups = interface._hd512_combine_config(
+                    num_splits, row_tiles, num_sms
+                )
+                assert (kb, split_groups) == (128, 0) or (
+                    kb in (16, 32, 64) and kb * split_groups == 128
+                )
+
+
 def test_flash_attn_combine_batch_idx_keyword_compatibility(monkeypatch):
     captured_batch_indices = []
 

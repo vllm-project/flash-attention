@@ -222,9 +222,9 @@ class AttentionMask:
                     seqlenk_col_limit_r2p = sm90_col_to_r2p_idx(seqlenk_col_limit)
                     mask_r2p_lambda(acc_S_mn, lambda s: r2p_bitmask_below(seqlenk_col_limit_r2p, s))
 
-        elif const_expr(
-            not mask_causal and not mask_local and mask_mod is not None
-        ):  # FlexAttention mask mod
+        elif const_expr(mask_mod is not None):
+            # FlexAttention mask mod. With causal / local the mask_mod still applies: the
+            # causal / local branch below masks the same scores on top (as apply_mask_sm100 does).
             nrow = const_expr(cute.size(tScS_mn.shape[0]))
             ncol = const_expr(cute.size(tScS_mn.shape[1]))
             has_fastdiv = const_expr(
@@ -283,7 +283,7 @@ class AttentionMask:
                     else:
                         acc_S_mn[r, col] = acc_S_mn[r, col] if cond else -cutlass.Float32.inf
 
-        else:  # Causal or local
+        if const_expr(mask_causal or mask_local):
             if const_expr(not self.swap_AB):
                 # If PackGQA, we split the work of compute divmod among threads in the same row
                 threads_per_row = thr_mma.tv_layout_C.shape[0][0]

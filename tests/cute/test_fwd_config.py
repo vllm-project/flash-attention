@@ -101,6 +101,19 @@ def test_selection_policy(changes, expected):
     assert {name: getattr(config, name) for name in expected} == expected
 
 
+def test_sm90_paged_sparse_splitkv():
+    inputs = make_inputs(
+        device_arch=90,
+        page_size=128,
+        use_block_sparsity=True,
+        **_DECODE,
+        **_HD128,
+    )
+    assert select_fwd_config(inputs).num_splits == 1
+    with pytest.raises(ValueError, match="SM90 block-sparse SplitKV requires contiguous KV"):
+        select_fwd_config(inputs._replace(requested_num_splits=2))
+
+
 @pytest.mark.parametrize(
     ("changes", "expected_splits", "expected_tile_n"),
     [

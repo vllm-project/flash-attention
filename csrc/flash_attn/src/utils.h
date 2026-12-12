@@ -319,7 +319,7 @@ int64_t resolve_thread_kv_page_slice_offset(
         // adjust the row offset to account for each thread loading multiple
         // rows
         auto final_thread_row_offset = 
-          ceil_div(final_row_offset, kGmemRowsPerThread) * kGmemRowsPerThread;
+          (final_row_offset / kGmemRowsPerThread) * kGmemRowsPerThread;
         block_row_offset = std::min(
             block_row_offset, int64_t(final_thread_row_offset));
     }

@@ -107,6 +107,7 @@ def get_scheduler_metadata(
     num_splits=0,    # Can be tuned for speed
     pack_gqa=None,   # Can be tuned for speed
     sm_margin=0,     # Can be tuned if some SMs are used for communication
+    batch_invariant=False,  # Must match the flash_attn_varlen_func call
 ):
     cache_seqlens = maybe_contiguous(cache_seqlens)
     if headdim_v is None:
@@ -128,6 +129,7 @@ def get_scheduler_metadata(
         num_splits,
         pack_gqa,
         sm_margin,
+        batch_invariant,
     )
 
     return scheduler_metadata
@@ -166,6 +168,7 @@ def flash_attn_varlen_func(
     cp_world_size=1,
     cp_rank=0,
     cp_tot_seqused_k=None,
+    batch_invariant=False,
 ):
     """dropout_p should be set to 0.0 during evaluation
     Supports multi-query and grouped-query attention (MQA/GQA) by passing in K, V with fewer heads
@@ -213,6 +216,10 @@ def flash_attn_varlen_func(
         return_attn_probs: bool. Whether to return the attention probabilities. This option is for
            testing only. The returned probabilities are not guaranteed to be correct
            (they might not have the right scaling).
+        batch_invariant: bool. FA3 only. Make each causal row's output independent of the other
+           sequences in the batch, for fp16/bf16: a decode row then matches the same row of a prefill
+           bitwise. Uses one split (num_splits must be 0 or 1). Not covered: sliding-window attention,
+           and fp8 at head dim 128.
     Return:
         out: (total, nheads, headdim).
         softmax_lse [optional, if return_softmax_lse=True]: (nheads, total_q_seqlen). The
@@ -250,6 +257,8 @@ def flash_attn_varlen_func(
             raise NotImplementedError("FA2 does not support s_aux")
         if num_splits > 1:
             raise NotImplementedError("FA2 does not support num_splits > 1")
+        if batch_invariant:
+            raise NotImplementedError("FA2 does not support batch_invariant")
         out, softmax_lse = torch.ops._vllm_fa2_C.varlen_fwd(
             q, k, v,
             out,
@@ -304,6 +313,7 @@ def flash_attn_varlen_func(
             cp_world_size,
             cp_rank,
             cp_tot_seqused_k,
+            batch_invariant,
         )
     else:
         raise ValueError(f"Unsupported FA version: {fa_version}")

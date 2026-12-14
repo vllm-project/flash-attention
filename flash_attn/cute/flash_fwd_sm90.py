@@ -2143,6 +2143,8 @@ class FlashAttentionForwardSm90(FlashAttentionForwardBase):
                             self.intra_wg_overlap,
                             self.qhead_per_kvhead if const_expr(self.pack_gqa) else 1,
                             self.q_subtile_factor,
+                            split_idx=split_idx if const_expr(self.is_split_kv) else None,
+                            num_splits=num_splits,
                         )
 
                 tile_scheduler.prefetch_next_work()
@@ -3219,10 +3221,11 @@ class FlashAttentionForwardSm90(FlashAttentionForwardBase):
                         else:
                             n_block_min = Int32(0)
                             n_block_max = n_block_max_full
-            # Mirror load_fp8: empty partitions consume a known-valid dummy
-            # K/V pair so the pipeline transaction count stays matched.  Their
-            # partial result is suppressed before SplitKV combine below.
-            is_empty_split = n_block_min >= n_block_max
+            # Sparse SplitKV uses the list occupancy from the sparse consumer below.
+            is_empty_split = False
+            if const_expr(not self.use_block_sparsity or not self.is_split_kv):
+                is_empty_split = n_block_min >= n_block_max
+            # Mirror load_fp8: empty partitions consume a dummy K/V pair.
             if const_expr(self.fp8_kv_dequant):
                 if is_empty_split:
                     n_block_min = Int32(0)
@@ -3368,6 +3371,8 @@ class FlashAttentionForwardSm90(FlashAttentionForwardBase):
                     self.warp_scheduler_barrier_arrive,
                     self.qhead_per_kvhead if const_expr(self.pack_gqa) else 1,
                     self.q_subtile_factor,
+                    split_idx=split_idx if const_expr(self.is_split_kv) else None,
+                    num_splits=num_splits,
                 )
 
                 # Release Q pipeline so the producer can load the next tile's Q

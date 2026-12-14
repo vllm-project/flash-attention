@@ -148,12 +148,13 @@ if (FA2_ENABLED)
     if (VLLM_GPU_LANG STREQUAL "CUDA")
         # SM12x needs its own SASS: other targets JIT-compile the sm_80 PTX, which
         # fails on drivers older than the build toolkit.
-        if(${CMAKE_CUDA_COMPILER_VERSION} VERSION_GREATER_EQUAL 12.9)
-            set(FA2_SM12X_ARCH "12.0f")
-        else()
-            set(FA2_SM12X_ARCH "12.0")
+        set(FA2_SUPPORTED_ARCHS "8.0+PTX")
+        if(CMAKE_CUDA_COMPILER_VERSION VERSION_GREATER_EQUAL 12.9)
+            list(APPEND FA2_SUPPORTED_ARCHS "12.0f")
+        elseif(CMAKE_CUDA_COMPILER_VERSION VERSION_GREATER_EQUAL 12.8)
+            list(APPEND FA2_SUPPORTED_ARCHS "12.0")
         endif()
-        cuda_archs_loose_intersection(FA2_ARCHS "8.0+PTX;${FA2_SM12X_ARCH}" "${CUDA_ARCHS}")
+        cuda_archs_loose_intersection(FA2_ARCHS "${FA2_SUPPORTED_ARCHS}" "${CUDA_ARCHS}")
         message(STATUS "FA2_ARCHS: ${FA2_ARCHS}")
 
         set_gencode_flags_for_srcs(

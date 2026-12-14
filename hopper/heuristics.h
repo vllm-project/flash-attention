@@ -9,7 +9,9 @@
 
 inline bool use_one_mma_wg(Flash_fwd_params const& params) {
     // assume pack_gqa for seqlen calculation
-    return params.arch >= 90 && (params.d == 128 || params.d == 64) && !params.is_local && 
+    // Under fixed_split_size with d <= 64, keep 2 MMA warpgroups so kBlockN stays identical across prefill & decode.
+    return params.arch >= 90 &&
+        (params.d == 128 || (params.d == 64 && params.fixed_split_size <= 0)) && !params.is_local &&
         params.seqlen_q * (params.h / params.h_k) <= 64;
 };
 

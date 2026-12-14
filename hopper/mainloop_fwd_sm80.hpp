@@ -218,6 +218,7 @@ struct CollectiveMainloopFwdSm80 {
         int cp_world_size;
         int cp_rank;
         int const* const cp_tot_seqused_k = nullptr;
+        int const split_size_blocks = 0;
     };
 
     // Device side kernel params

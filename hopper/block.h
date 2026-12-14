@@ -15,7 +15,8 @@ struct BlockMN {
             SeqlenInfo_t const& seqlen_info,
             int const m_block, int const bidb, int const split_idx, int const num_splits,
             int const window_size_left, int const window_size_right,
-            cutlass::FastDivmod const& qhead_per_khead_divmod) {
+            cutlass::FastDivmod const& qhead_per_khead_divmod,
+            int const split_size_blocks = 0) {
 
         int seqlen_k = seqlen_info.seqlen_k;
         int const seqlen_q = seqlen_info.seqlen_q;
@@ -56,7 +57,9 @@ struct BlockMN {
             int num_splits_dynamic = reinterpret_cast<int&>(num_splits_dynamic_u);
             int split_idx_actual = split_idx & 0x0000FFFF;
             int num_splits_actual = num_splits_dynamic > 0 ? num_splits_dynamic : num_splits;
-            int num_n_blocks_per_split = n_block_max <= n_block_min ? 0 : cute::ceil_div(n_block_max - n_block_min, num_splits_actual);
+            int num_n_blocks_per_split = split_size_blocks > 0
+                ? split_size_blocks
+                : (n_block_max <= n_block_min ? 0 : cute::ceil_div(n_block_max - n_block_min, num_splits_actual));
             n_block_min = n_block_min + split_idx_actual * num_n_blocks_per_split;
             n_block_max = std::min(n_block_min + num_n_blocks_per_split, n_block_max);
             // if (threadIdx.x == 128) { printf("Inside, bid.x = %d, bid.y = %d, bid.z = %d, split_idx = %d, num_splits_dynamic = %d, num_splits_actual = %d, num_n_blocks_per_split = %d, n_block_min: %d, n_block_max: %d\n", blockIdx.x, blockIdx.y, blockIdx.z, split_idx, num_splits_dynamic, num_splits_actual, num_n_blocks_per_split, n_block_min, n_block_max); }
@@ -73,11 +76,12 @@ struct BlockMN {
             SeqlenInfo_t const& seqlen_info,
             int const m_block, int const bidb, int const split_idx, int const num_splits,
             int const window_size_left, int const window_size_right,
-            cutlass::FastDivmod const& qhead_per_khead_divmod) {
+            cutlass::FastDivmod const& qhead_per_khead_divmod,
+            int const split_size_blocks = 0) {
         // TODO: check logic with n_offset
         auto [n_block_min, n_block_max, n_offset] = get_n_block_min_max(
             seqlen_info, m_block, bidb, split_idx, num_splits,
-            window_size_left, window_size_right, qhead_per_khead_divmod);
+            window_size_left, window_size_right, qhead_per_khead_divmod, split_size_blocks);
         int const idx_k_new_min = std::max(n_block_min * kBlockN + n_offset - seqlen_info.seqlen_k_og, 0);
         int const idx_k_new_max = std::min(n_block_max * kBlockN + n_offset - seqlen_info.seqlen_k_og, seqlen_info.seqlen_k_new);
         int const n_block_new_min = idx_k_new_min / kBlockN;

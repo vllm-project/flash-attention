@@ -55,7 +55,8 @@ __global__ void prepare_varlen_num_blocks_kernel(
         bool enable_pdl,
         bool is_causal,
         bool packgqa,
-        int max_kvblocks_in_l2) {
+        int max_kvblocks_in_l2,
+        int split_size_blocks) {
 
     static constexpr int kNumBatchPerWarp = cutlass::NumThreadsPerWarp - 1;
     static constexpr int kSmemSize = 1;
@@ -141,7 +142,15 @@ __global__ void prepare_varlen_num_blocks_kernel(
     };
     
     int num_splits_dynamic;
-    if (int(gridDim.x) > 1 || num_splits_static == 1) {
+    if (split_size_blocks > 0) {
+        if (int(gridDim.x) > 1 || num_splits_static == 1) {
+            num_splits_dynamic = 1;
+        } else {
+            num_splits_dynamic = batch_idx < num_batch && lane < kNumBatchPerWarp
+                ? std::max(1, std::min(cutlass::ceil_div(num_n_blocks, split_size_blocks), num_splits_static)) : 1;
+            num_n_blocks = std::min(num_n_blocks, split_size_blocks);
+        }
+    } else if (int(gridDim.x) > 1 || num_splits_static == 1) {
         // set num splits for all batches to 1 (note that user expects num_splits_static to mean upper bound on splits)
         // for batch size > 992, we expect GPU occupancy to not be an issue except in degenerate cases (e.g., most are zero-length)
         num_splits_dynamic = 1;
@@ -212,7 +221,8 @@ __global__ void prepare_varlen_num_blocks_kernel(
 } // flash
 
 void prepare_varlen_num_blocks(Flash_fwd_params &params, cudaStream_t stream, bool packgqa,
-                               int blockM, int blockN, bool enable_pdl) {
+                               int blockM, int blockN, bool enable_pdl,
+                               int split_size_blocks) {
     int qhead_per_khead = cutlass::ceil_div(params.h, params.h_k);
     int num_warps = cutlass::ceil_div(params.b, 31); // warp switch will cap this at 32
     int num_ctas = cutlass::ceil_div(params.b, 31 * 32);
@@ -244,7 +254,8 @@ void prepare_varlen_num_blocks(Flash_fwd_params &params, cudaStream_t stream, bo
                 enable_pdl,
                 params.is_causal,
                 packgqa,
-                max_kvblocks_in_l2);
+                max_kvblocks_in_l2,
+                split_size_blocks);
         });
     });
 }

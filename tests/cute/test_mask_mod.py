@@ -3409,5 +3409,444 @@ def test_compute_block_sparsity_mask_mod_aux_scalars_runs():
     assert blocks.mask_block_idx.shape == (1, 1, 2, 1)
 
 
+@pytest.mark.parametrize("seqlen_q,seqlen_k", [(512, 512), (300, 300)])
+@pytest.mark.parametrize("headdim", [128, 256])
+@pytest.mark.parametrize("pack_gqa", [False, True])
+@pytest.mark.parametrize("mask_name", ["block_diagonal", "document"])
+@pytest.mark.parametrize(
+    "causal,window_size_left,window_size_right",
+    [
+        (True, None, None),
+        (False, 128, 0),
+        (False, 128, 64),
+        (False, None, 64),
+    ],
+)
+def test_mask_mod_with_causal_and_local_window(
+    seqlen_q,
+    seqlen_k,
+    headdim,
+    pack_gqa,
+    mask_name,
+    causal,
+    window_size_left,
+    window_size_right,
+):
+    """Verify mask_mod composes with causal and local window bounds (mask_mod AND window).
+
+    Exercises aligned (512) and partial trailing Q/K tiles (300, ensuring interior
+    mask_seqlen=False blocks on partial Q tiles with non-self-clamping document
+    aux_tensors), both pack_gqa modes, batch/head-dependent document masks, and
+    both output and LSE accuracy against an exact FP32 reference.
+    """
+    if pack_gqa and COMPUTE_CAPABILITY < 9:
+        pytest.skip("pack_gqa requires SM90+")
+    if COMPUTE_CAPABILITY in (10, 11) and mask_name == "document" and seqlen_q % 128 != 0:
+        pytest.skip("SM100 dense mask_mod path does not enable check_q_boundary")
+
+    torch.manual_seed(0)
+    batch_size = 2
+    nheads = 8
+    nheads_kv = 4
+    dtype = torch.bfloat16
+    scale = 1.0 / math.sqrt(headdim)
+
+    q = torch.randn(batch_size, seqlen_q, nheads, headdim, device="cuda", dtype=dtype)
+    k = torch.randn(batch_size, seqlen_k, nheads_kv, headdim, device="cuda", dtype=dtype)
+    v = torch.randn(batch_size, seqlen_k, nheads_kv, headdim, device="cuda", dtype=dtype)
+
+    mask_mod_cute, mask_mod_flex = get_mask_pair(
+        mask_name, seqlen_q=seqlen_q, seqlen_k=seqlen_k
+    )
+    aux_tensors_arg = None
+
+    q_idx = torch.arange(seqlen_q, device="cuda")[:, None]
+    kv_idx = torch.arange(seqlen_k, device="cuda")[None, :]
+    q_abs = q_idx + (seqlen_k - seqlen_q)
+
+    if mask_name == "block_diagonal":
+        mod_keep = mask_mod_flex(0, 0, q_idx, kv_idx).view(1, 1, seqlen_q, seqlen_k)
+    else:
+        doc_len = max(seqlen_q, seqlen_k)
+        # Distinct per-(batch, head) contiguous documents so head/batch indexing
+        # under pack_gqa is genuinely tested while kv == q_idx is always valid.
+        pos = torch.arange(doc_len, device="cuda", dtype=torch.int32)
+        doc_ids = torch.empty((batch_size, nheads, doc_len), device="cuda", dtype=torch.int32)
+        for b in range(batch_size):
+            for h in range(nheads):
+                bh = b * nheads + h
+                doc_size = 64 + (bh % 4) * 32
+                doc_ids[b, h] = (pos + bh * 23) // doc_size
+        doc_ids.__leading_dim__ = 2
+        aux_tensors_arg = [doc_ids]
+        mod_keep = doc_ids[:, :, :seqlen_q, None] == doc_ids[:, :, None, :seqlen_k]
+
+    if causal:
+        win_keep = kv_idx <= q_abs
+    else:
+        win_keep = torch.ones((seqlen_q, seqlen_k), dtype=torch.bool, device="cuda")
+        if window_size_left is not None:
+            win_keep = win_keep & ((q_abs - kv_idx) <= window_size_left)
+        if window_size_right is not None:
+            win_keep = win_keep & ((kv_idx - q_abs) <= window_size_right)
+    keep = mod_keep & win_keep.view(1, 1, seqlen_q, seqlen_k)
+
+    out = torch.empty_like(q)
+    lse = torch.empty(batch_size, nheads, seqlen_q, device="cuda", dtype=torch.float32)
+    _flash_attn_fwd(
+        q=q,
+        k=k,
+        v=v,
+        out=out,
+        lse=lse,
+        cu_seqlens_q=None,
+        cu_seqlens_k=None,
+        seqused_q=None,
+        seqused_k=None,
+        page_table=None,
+        softmax_scale=scale,
+        causal=causal,
+        softcap=None,
+        window_size_left=window_size_left,
+        window_size_right=window_size_right,
+        learnable_sink=None,
+        pack_gqa=pack_gqa,
+        mask_mod=mask_mod_cute,
+        aux_tensors=aux_tensors_arg,
+        return_lse=True,
+    )
+
+    # Exact FP32 reference for both output and LSE
+    k_rep = k.repeat_interleave(nheads // nheads_kv, dim=2).float()
+    v_rep = v.repeat_interleave(nheads // nheads_kv, dim=2).float()
+    scores = torch.einsum("bqhd,bkhd->bhqk", q.float(), k_rep) * scale
+    scores = scores.masked_fill(~keep, float("-inf"))
+    ref_lse = torch.logsumexp(scores, dim=-1)
+    probs = torch.softmax(scores, dim=-1)
+    ref = torch.einsum("bhqk,bkhd->bqhd", probs, v_rep)
+
+    torch.testing.assert_close(out.float(), ref, atol=2e-2, rtol=2e-2)
+    torch.testing.assert_close(lse, ref_lse, atol=2e-2, rtol=2e-2)
+
+
+@pytest.mark.skipif(
+    COMPUTE_CAPABILITY != 9,
+    reason="SM90 backward shares AttentionMask.apply_mask (including SdP_swapAB)",
+)
+@pytest.mark.parametrize("seqlen", [256, 300])
+@pytest.mark.parametrize("headdim", [64, 192])  # 64 -> SdP_swapAB=True, 192 -> SdP_swapAB=False
+@pytest.mark.parametrize("mask_name", ["block_diagonal", "document"])
+@pytest.mark.parametrize(
+    "causal,window_size_left,window_size_right",
+    [
+        (True, None, None),
+        (False, 128, 64),
+    ],
+)
+def test_bwd_mask_mod_with_causal_and_local_window(
+    seqlen,
+    headdim,
+    mask_name,
+    causal,
+    window_size_left,
+    window_size_right,
+):
+    """Verify SM90 backward dQ/dK/dV when mask_mod composes with causal/local masking."""
+    torch.manual_seed(7)
+    batch_size = 2
+    nheads = 8
+    nheads_kv = 4
+    dtype = torch.bfloat16
+    scale = 1.0 / math.sqrt(headdim)
+
+    q = torch.randn(batch_size, seqlen, nheads, headdim, device="cuda", dtype=dtype)
+    k = torch.randn(batch_size, seqlen, nheads_kv, headdim, device="cuda", dtype=dtype)
+    v = torch.randn(batch_size, seqlen, nheads_kv, headdim, device="cuda", dtype=dtype)
+    dout = torch.randn_like(q)
+
+    mask_mod_cute, mask_mod_flex = get_mask_pair(mask_name, seqlen_q=seqlen, seqlen_k=seqlen)
+    aux_tensors_arg = None
+
+    q_idx = torch.arange(seqlen, device="cuda")[:, None]
+    kv_idx = torch.arange(seqlen, device="cuda")[None, :]
+    if mask_name == "block_diagonal":
+        mod_keep = mask_mod_flex(0, 0, q_idx, kv_idx).view(1, 1, seqlen, seqlen)
+    else:
+        pos = torch.arange(seqlen, device="cuda", dtype=torch.int32)
+        doc_ids = torch.empty((batch_size, nheads, seqlen), device="cuda", dtype=torch.int32)
+        for b in range(batch_size):
+            for h in range(nheads):
+                bh = b * nheads + h
+                doc_size = 64 + (bh % 4) * 32
+                doc_ids[b, h] = (pos + bh * 19) // doc_size
+        doc_ids.__leading_dim__ = 2
+        aux_tensors_arg = [doc_ids]
+        mod_keep = doc_ids[:, :, :, None] == doc_ids[:, :, None, :]
+
+    if causal:
+        win_keep = kv_idx <= q_idx
+    else:
+        win_keep = torch.ones((seqlen, seqlen), dtype=torch.bool, device="cuda")
+        if window_size_left is not None:
+            win_keep = win_keep & ((q_idx - kv_idx) <= window_size_left)
+        if window_size_right is not None:
+            win_keep = win_keep & ((kv_idx - q_idx) <= window_size_right)
+    keep = mod_keep & win_keep.view(1, 1, seqlen, seqlen)
+
+    out = torch.empty_like(q)
+    lse = torch.empty(batch_size, nheads, seqlen, device="cuda", dtype=torch.float32)
+    _flash_attn_fwd(
+        q=q,
+        k=k,
+        v=v,
+        out=out,
+        lse=lse,
+        softmax_scale=scale,
+        causal=causal,
+        window_size_left=window_size_left,
+        window_size_right=window_size_right,
+        mask_mod=mask_mod_cute,
+        aux_tensors=aux_tensors_arg,
+        return_lse=True,
+    )
+    dq, dk, dv = _flash_attn_bwd(
+        q=q,
+        k=k,
+        v=v,
+        out=out,
+        dout=dout,
+        lse=lse,
+        softmax_scale=scale,
+        causal=causal,
+        window_size_left=window_size_left,
+        window_size_right=window_size_right,
+        mask_mod=mask_mod_cute,
+        aux_tensors=aux_tensors_arg,
+    )
+
+    # Exact FP32 autograd reference
+    q_ref = q.float().detach().requires_grad_(True)
+    k_ref = k.float().detach().requires_grad_(True)
+    v_ref = v.float().detach().requires_grad_(True)
+    k_rep = k_ref.repeat_interleave(nheads // nheads_kv, dim=2)
+    v_rep = v_ref.repeat_interleave(nheads // nheads_kv, dim=2)
+    scores = torch.einsum("bqhd,bkhd->bhqk", q_ref, k_rep) * scale
+    scores = scores.masked_fill(~keep, float("-inf"))
+    ref_out = torch.einsum("bhqk,bkhd->bqhd", torch.softmax(scores, dim=-1), v_rep)
+    ref_out.backward(dout.float())
+
+    torch.testing.assert_close(dq.float(), q_ref.grad, atol=5e-2, rtol=5e-2)
+    torch.testing.assert_close(dk.float(), k_ref.grad, atol=5e-2, rtol=5e-2)
+    torch.testing.assert_close(dv.float(), v_ref.grad, atol=5e-2, rtol=5e-2)
+
+
+@pytest.mark.parametrize("seqlen_q,seqlen_k", [(512, 1024), (200, 500)])
+@pytest.mark.parametrize(
+    "window_left,sw_clamp",
+    [
+        (255, 256),  # Sliding window + clamped bidirectional mm_prefix span
+        (None, 0),   # Full causal + bidirectional mm_prefix span
+    ],
+)
+def test_mm_prefix_mask_mod_with_window_bounds(seqlen_q, seqlen_k, window_left, sw_clamp):
+    """Verify PrefixLM-style bidirectional-span mask_mod with bounding window_size
+    retains native window pruning and matches unpruned (None, None) + FP32 reference."""
+    from flash_attn.cute.interface import _resolve_causal_local_window
+
+    if COMPUTE_CAPABILITY in (10, 11) and seqlen_q % 128 != 0:
+        pytest.skip("SM100 dense mask_mod path does not enable check_q_boundary")
+
+    torch.manual_seed(42)
+    batch_size = 1
+    nheads = 8
+    nheads_kv = 4
+    headdim = 256
+    dtype = torch.bfloat16
+    scale = 1.0 / math.sqrt(headdim)
+
+    ctx_off = seqlen_k - seqlen_q
+    spans = [(ctx_off + 20, ctx_off + 110), (ctx_off + 130, min(seqlen_k, ctx_off + 190))]
+    max_span = max(hi - lo for lo, hi in spans)
+
+    q_ranges = torch.full((seqlen_q, 2), -1, dtype=torch.int32, device="cuda")
+    for lo, hi in spans:
+        for pos in range(lo, hi):
+            ql = pos - ctx_off
+            if 0 <= ql < seqlen_q:
+                q_ranges[ql, 0] = lo
+                q_ranges[ql, 1] = hi - 1
+
+    @cute.jit
+    def mm_prefix_mask_mod(batch_idx, head_idx, q_idx, kv_idx, seqlen_info, aux_tensors):
+        q_r = aux_tensors[0]
+        off = utils.scalar_to_ssa(seqlen_info.seqlen_k - seqlen_info.seqlen_q, cutlass.Int32)
+        q_abs = q_idx + off
+        q_local = utils.ssa_to_scalar(q_idx)
+        r_start = utils.scalar_to_ssa(q_r[q_local, 0], cutlass.Int32)
+        r_end = utils.scalar_to_ssa(q_r[q_local, 1], cutlass.Int32)
+        mm = (kv_idx >= r_start) & (kv_idx <= r_end)
+        if cutlass.const_expr(sw_clamp > 0):
+            sw = utils.scalar_to_ssa(cutlass.Int32(sw_clamp), cutlass.Int32)
+            keep = (kv_idx <= q_abs) & ((q_abs - kv_idx) < sw)
+            mm = mm & ((q_abs - kv_idx) < sw)
+            return keep | mm
+        else:
+            return (kv_idx <= q_abs) | mm
+
+    # Guard against regressions that silently disable local window pruning with mask_mod.
+    resolved_causal, resolved_local, resolved_wl, resolved_wr = _resolve_causal_local_window(
+        False, window_left, max_span, mask_mod=mm_prefix_mask_mod
+    )
+    assert not resolved_causal and resolved_local
+    assert resolved_wl == window_left and resolved_wr == max_span
+
+    q = torch.randn(batch_size, seqlen_q, nheads, headdim, device="cuda", dtype=dtype)
+    k = torch.randn(batch_size, seqlen_k, nheads_kv, headdim, device="cuda", dtype=dtype)
+    v = torch.randn(batch_size, seqlen_k, nheads_kv, headdim, device="cuda", dtype=dtype)
+
+    out_pruned = torch.empty_like(q)
+    lse_pruned = torch.empty(batch_size, nheads, seqlen_q, device="cuda", dtype=torch.float32)
+    out_unpruned = torch.empty_like(q)
+    lse_unpruned = torch.empty(batch_size, nheads, seqlen_q, device="cuda", dtype=torch.float32)
+    for out, lse, wl, wr in [
+        (out_pruned, lse_pruned, window_left, max_span),
+        (out_unpruned, lse_unpruned, None, None),
+    ]:
+        _flash_attn_fwd(
+            q=q,
+            k=k,
+            v=v,
+            out=out,
+            lse=lse,
+            cu_seqlens_q=None,
+            cu_seqlens_k=None,
+            seqused_q=None,
+            seqused_k=None,
+            page_table=None,
+            softmax_scale=scale,
+            causal=False,
+            softcap=None,
+            window_size_left=wl,
+            window_size_right=wr,
+            learnable_sink=None,
+            mask_mod=mm_prefix_mask_mod,
+            aux_tensors=[q_ranges],
+            return_lse=True,
+        )
+
+    # Exact FP32 reference
+    q_abs = torch.arange(seqlen_q, device="cuda")[:, None] + ctx_off
+    kv_idx = torch.arange(seqlen_k, device="cuda")[None, :]
+    keep = kv_idx <= q_abs
+    if sw_clamp > 0:
+        keep = keep & ((q_abs - kv_idx) < sw_clamp)
+    for lo, hi in spans:
+        in_span = (q_abs >= lo) & (q_abs < hi) & (kv_idx >= lo) & (kv_idx < hi)
+        if sw_clamp > 0:
+            in_span = in_span & ((q_abs - kv_idx) < sw_clamp)
+        keep = keep | in_span
+
+    k_rep = k.repeat_interleave(nheads // nheads_kv, dim=2).float()
+    v_rep = v.repeat_interleave(nheads // nheads_kv, dim=2).float()
+    scores = torch.einsum("bqhd,bkhd->bhqk", q.float(), k_rep) * scale
+    scores = scores.masked_fill(~keep.view(1, 1, seqlen_q, seqlen_k), float("-inf"))
+    ref_lse = torch.logsumexp(scores, dim=-1)
+    ref = torch.einsum("bhqk,bkhd->bqhd", torch.softmax(scores, dim=-1), v_rep)
+
+    torch.testing.assert_close(out_pruned, out_unpruned, atol=1e-2, rtol=1e-2)
+    torch.testing.assert_close(lse_pruned, lse_unpruned, atol=1e-2, rtol=1e-2)
+    torch.testing.assert_close(out_pruned.float(), ref, atol=2e-2, rtol=2e-2)
+    torch.testing.assert_close(lse_pruned, ref_lse, atol=2e-2, rtol=2e-2)
+
+
+@pytest.mark.parametrize(
+    "causal,window_size_left,window_size_right",
+    [
+        (True, None, None),
+        (False, 128, 0),
+    ],
+)
+def test_varlen_empty_k_with_aux_mask_mod_and_local_window(
+    causal, window_size_left, window_size_right
+):
+    """Verify a mixed varlen batch containing an empty-K sample (k_len=0) alongside
+    a non-empty sample enters the kernel safely with aux_tensors + causal/local."""
+    if COMPUTE_CAPABILITY in (10, 11):
+        pytest.skip("SM100 dense mask_mod path does not guard empty-K aux_tensors")
+
+    torch.manual_seed(11)
+    q_lengths = [64, 128]
+    k_lengths = [0, 256]
+    batch_size = len(q_lengths)
+    total_q = sum(q_lengths)
+    total_k = sum(k_lengths)
+    nheads = 8
+    nheads_kv = 4
+    headdim = 128
+    dtype = torch.bfloat16
+    scale = 1.0 / math.sqrt(headdim)
+
+    q = torch.randn(total_q, nheads, headdim, device="cuda", dtype=dtype)
+    k = torch.randn(total_k, nheads_kv, headdim, device="cuda", dtype=dtype)
+    v = torch.randn(total_k, nheads_kv, headdim, device="cuda", dtype=dtype)
+    cu_seqlens_q = torch.tensor([0, q_lengths[0], total_q], device="cuda", dtype=torch.int32)
+    cu_seqlens_k = torch.tensor([0, k_lengths[0], total_k], device="cuda", dtype=torch.int32)
+
+    max_len = max(max(q_lengths), max(k_lengths))
+    pos = torch.arange(max_len, device="cuda", dtype=torch.int32)
+    doc_ids = torch.empty((batch_size, nheads, max_len), device="cuda", dtype=torch.int32)
+    for b in range(batch_size):
+        for h in range(nheads):
+            doc_ids[b, h] = (pos + (b * nheads + h) * 17) // 96
+    doc_ids.__leading_dim__ = 2
+    mask_mod_cute, _ = get_mask_pair("document", seqlen_q=max(q_lengths), seqlen_k=max(k_lengths))
+
+    out, lse, *_ = _flash_attn_fwd(
+        q=q,
+        k=k,
+        v=v,
+        cu_seqlens_q=cu_seqlens_q,
+        cu_seqlens_k=cu_seqlens_k,
+        max_seqlen_q=max(q_lengths),
+        max_seqlen_k=max(k_lengths),
+        softmax_scale=scale,
+        causal=causal,
+        window_size_left=window_size_left,
+        window_size_right=window_size_right,
+        mask_mod=mask_mod_cute,
+        aux_tensors=[doc_ids],
+        return_lse=True,
+    )
+
+    # Sample 0 has k_len=0: output must be exact zeros and LSE must be -inf.
+    assert torch.equal(out[: q_lengths[0]], torch.zeros_like(out[: q_lengths[0]]))
+    assert torch.equal(
+        lse[:, : q_lengths[0]],
+        torch.full_like(lse[:, : q_lengths[0]], float("-inf")),
+    )
+
+    # Sample 1 (q_len=128, k_len=256) must match exact FP32 reference.
+    q1 = q[q_lengths[0] :].float()
+    k1 = k.repeat_interleave(nheads // nheads_kv, dim=1).float()
+    v1 = v.repeat_interleave(nheads // nheads_kv, dim=1).float()
+    q_idx = torch.arange(q_lengths[1], device="cuda")[:, None]
+    kv_idx = torch.arange(k_lengths[1], device="cuda")[None, :]
+    q_abs = q_idx + (k_lengths[1] - q_lengths[1])
+    mod_keep = doc_ids[1, :, : q_lengths[1], None] == doc_ids[1, :, None, : k_lengths[1]]
+    if causal:
+        win_keep = kv_idx <= q_abs
+    else:
+        win_keep = (kv_idx <= q_abs) & ((q_abs - kv_idx) <= window_size_left)
+    keep = mod_keep & win_keep.view(1, q_lengths[1], k_lengths[1])
+
+    scores = torch.einsum("qhd,khd->hqk", q1, k1) * scale
+    scores = scores.masked_fill(~keep, float("-inf"))
+    ref_lse1 = torch.logsumexp(scores, dim=-1)
+    ref_out1 = torch.einsum("hqk,khd->qhd", torch.softmax(scores, dim=-1), v1)
+
+    torch.testing.assert_close(out[q_lengths[0] :].float(), ref_out1, atol=2e-2, rtol=2e-2)
+    torch.testing.assert_close(lse[:, q_lengths[0] :], ref_lse1, atol=2e-2, rtol=2e-2)
+
+
 if __name__ == "__main__":
     pytest.main([__file__, "-v", "-s"])

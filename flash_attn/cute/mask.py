@@ -175,6 +175,111 @@ class AttentionMask:
         return self.seqlen_info.seqlen_k
 
     @cute.jit
+    def _apply_mask_mod(
+        self,
+        acc_S_mn: cute.Tensor,
+        tScS_mn: cute.Tensor,
+        t0ScS_mn: cute.Tensor,
+        batch_idx: cutlass.Int32,
+        head_idx: cutlass.Int32,
+        m_block: cutlass.Int32,
+        n_block: cutlass.Int32,
+        mask_seqlen: cutlass.Constexpr[bool],
+        mask_mod: cutlass.Constexpr[Callable],
+        aux_data: AuxData = AuxData(),
+    ) -> None:
+        ROW = 0 if const_expr(not self.swap_AB) else 1
+        COL = 1 if const_expr(not self.swap_AB) else 0
+        thr_col_offset = tScS_mn[0][COL]
+        nrow = const_expr(cute.size(tScS_mn.shape[0]))
+        ncol = const_expr(cute.size(tScS_mn.shape[1]))
+
+        for r in cutlass.range_constexpr(nrow):
+            # Respect swap_AB: ROW/COL determine which coordinate component corresponds to Q/KV.
+            local_row = tScS_mn[r, 0][ROW]
+            global_row_idx = local_row + m_block * self.tile_m
+            row_for_mod = global_row_idx
+            head_idx_for_mod = head_idx
+            if const_expr(self.qhead_per_kvhead_packgqa != 1):
+                head_offset = global_row_idx % self.qhead_per_kvhead_packgqa
+                head_idx_for_mod = head_idx * self.qhead_per_kvhead_packgqa + head_offset
+                row_for_mod = global_row_idx // self.qhead_per_kvhead_packgqa
+
+            # Guard call_mask_mod against OOB Q/KV indices (including empty varlen
+            # sequences, negative dummy n_block=-1, and partial trailing Q tiles on
+            # interior mask_seqlen=False blocks) so aux_tensors loads stay in bounds.
+            q_in_bounds = (row_for_mod >= cutlass.Int32(0)) and (row_for_mod < self.seqlen_q)
+            if const_expr(mask_seqlen):
+                for col in cutlass.range_constexpr(ncol):
+                    col_idx_local = t0ScS_mn[0, col][COL]
+                    global_col_idx = thr_col_offset + col_idx_local + n_block * self.tile_n
+                    in_bounds = (
+                        q_in_bounds
+                        and (global_col_idx >= cutlass.Int32(0))
+                        and (global_col_idx < self.seqlen_k)
+                    )
+                    if in_bounds:
+                        batch_idx_ssa = utils.scalar_to_ssa(batch_idx, cutlass.Int32)
+                        head_idx_ssa = utils.scalar_to_ssa(head_idx_for_mod, cutlass.Int32)
+                        q_idx_ssa = utils.scalar_to_ssa(row_for_mod, cutlass.Int32)
+                        kv_idx_ssa = utils.scalar_to_ssa(global_col_idx, cutlass.Int32)
+                        mask_value = call_mask_mod(
+                            mask_mod,
+                            batch_idx_ssa,
+                            head_idx_ssa,
+                            q_idx_ssa,
+                            kv_idx_ssa,
+                            self.seqlen_info,
+                            aux_data,
+                        )
+                        cond = cutlass.Boolean(utils.ssa_to_scalar(mask_value))
+                        acc_S_mn[r, col] = acc_S_mn[r, col] if cond else -cutlass.Float32.inf
+                    else:
+                        acc_S_mn[r, col] = -cutlass.Float32.inf
+            elif const_expr(aux_data.tensors is not None):
+                # Interior block: callers guarantee KV indices are in-bounds, while
+                # OOB Q padding rows on partial trailing tiles are skipped so aux_tensors
+                # loads stay safe (their accumulator rows are discarded by the epilogue).
+                if q_in_bounds:
+                    for col in cutlass.range_constexpr(ncol):
+                        col_idx_local = t0ScS_mn[0, col][COL]
+                        global_col_idx = thr_col_offset + col_idx_local + n_block * self.tile_n
+                        batch_idx_ssa = utils.scalar_to_ssa(batch_idx, cutlass.Int32)
+                        head_idx_ssa = utils.scalar_to_ssa(head_idx_for_mod, cutlass.Int32)
+                        q_idx_ssa = utils.scalar_to_ssa(row_for_mod, cutlass.Int32)
+                        kv_idx_ssa = utils.scalar_to_ssa(global_col_idx, cutlass.Int32)
+                        mask_value = call_mask_mod(
+                            mask_mod,
+                            batch_idx_ssa,
+                            head_idx_ssa,
+                            q_idx_ssa,
+                            kv_idx_ssa,
+                            self.seqlen_info,
+                            aux_data,
+                        )
+                        cond = cutlass.Boolean(utils.ssa_to_scalar(mask_value))
+                        acc_S_mn[r, col] = acc_S_mn[r, col] if cond else -cutlass.Float32.inf
+            else:
+                for col in cutlass.range_constexpr(ncol):
+                    col_idx_local = t0ScS_mn[0, col][COL]
+                    global_col_idx = thr_col_offset + col_idx_local + n_block * self.tile_n
+                    batch_idx_ssa = utils.scalar_to_ssa(batch_idx, cutlass.Int32)
+                    head_idx_ssa = utils.scalar_to_ssa(head_idx_for_mod, cutlass.Int32)
+                    q_idx_ssa = utils.scalar_to_ssa(row_for_mod, cutlass.Int32)
+                    kv_idx_ssa = utils.scalar_to_ssa(global_col_idx, cutlass.Int32)
+                    mask_value = call_mask_mod(
+                        mask_mod,
+                        batch_idx_ssa,
+                        head_idx_ssa,
+                        q_idx_ssa,
+                        kv_idx_ssa,
+                        self.seqlen_info,
+                        aux_data,
+                    )
+                    cond = cutlass.Boolean(utils.ssa_to_scalar(mask_value))
+                    acc_S_mn[r, col] = acc_S_mn[r, col] if cond else -cutlass.Float32.inf
+
+    @cute.jit
     def apply_mask(
         self,
         acc_S: cute.Tensor,
@@ -225,65 +330,33 @@ class AttentionMask:
         elif const_expr(
             not mask_causal and not mask_local and mask_mod is not None
         ):  # FlexAttention mask mod
-            nrow = const_expr(cute.size(tScS_mn.shape[0]))
-            ncol = const_expr(cute.size(tScS_mn.shape[1]))
-            has_fastdiv = const_expr(
-                fastdiv_mods is not None
-                and fastdiv_mods[0] is not None
-                and fastdiv_mods[1] is not None
+            self._apply_mask_mod(
+                acc_S_mn,
+                tScS_mn,
+                t0ScS_mn,
+                batch_idx,
+                head_idx,
+                m_block,
+                n_block,
+                mask_seqlen,
+                mask_mod,
+                aux_data,
             )
-            wrap_aux_indices = const_expr(
-                has_fastdiv and mask_seqlen and const_expr(aux_data.tensors is not None)
-            )
-
-            for r in cutlass.range_constexpr(nrow):
-                # Respect swap_AB: ROW/COL determine which coordinate component corresponds to Q/KV.
-                local_row = tScS_mn[r, 0][ROW]
-                global_row_idx = local_row + m_block * self.tile_m
-                row_for_mod = global_row_idx
-                head_idx_for_mod = head_idx
-                if const_expr(self.qhead_per_kvhead_packgqa != 1):
-                    head_offset = global_row_idx % self.qhead_per_kvhead_packgqa
-                    head_idx_for_mod = head_idx * self.qhead_per_kvhead_packgqa + head_offset
-                    row_for_mod = global_row_idx // self.qhead_per_kvhead_packgqa
-                row_for_seqlen = row_for_mod
-                if const_expr(wrap_aux_indices):
-                    _, row_for_mod = divmod(row_for_mod, fastdiv_mods[0])
-
-                for col in cutlass.range_constexpr(ncol):
-                    col_idx_local = t0ScS_mn[0, col][COL]
-                    # Convert to absolute column index
-                    global_col_idx = thr_col_offset + col_idx_local + n_block * self.tile_n
-                    col_for_mod = global_col_idx
-                    if const_expr(wrap_aux_indices):
-                        _, col_for_mod = divmod(global_col_idx, fastdiv_mods[1])
-
-                    batch_idx_ssa = utils.scalar_to_ssa(batch_idx, cutlass.Int32)
-                    head_idx_ssa = utils.scalar_to_ssa(head_idx_for_mod, cutlass.Int32)
-                    q_idx_ssa = utils.scalar_to_ssa(row_for_mod, cutlass.Int32)
-                    kv_idx_ssa = utils.scalar_to_ssa(col_for_mod, cutlass.Int32)
-                    mask_value = call_mask_mod(
-                        mask_mod,
-                        batch_idx_ssa,
-                        head_idx_ssa,
-                        q_idx_ssa,
-                        kv_idx_ssa,
-                        self.seqlen_info,
-                        aux_data,
-                    )
-                    cond = cutlass.Boolean(utils.ssa_to_scalar(mask_value))
-                    if const_expr(mask_seqlen):
-                        out_of_bounds = (row_for_seqlen >= self.seqlen_q) or (
-                            global_col_idx >= self.seqlen_k
-                        )
-                        if out_of_bounds:
-                            acc_S_mn[r, col] = -cutlass.Float32.inf
-                        else:
-                            acc_S_mn[r, col] = acc_S_mn[r, col] if cond else -cutlass.Float32.inf
-                    else:
-                        acc_S_mn[r, col] = acc_S_mn[r, col] if cond else -cutlass.Float32.inf
 
         else:  # Causal or local
+            if const_expr(mask_mod is not None):
+                self._apply_mask_mod(
+                    acc_S_mn,
+                    tScS_mn,
+                    t0ScS_mn,
+                    batch_idx,
+                    head_idx,
+                    m_block,
+                    n_block,
+                    mask_seqlen,
+                    mask_mod,
+                    aux_data,
+                )
             if const_expr(not self.swap_AB):
                 # If PackGQA, we split the work of compute divmod among threads in the same row
                 threads_per_row = thr_mma.tv_layout_C.shape[0][0]

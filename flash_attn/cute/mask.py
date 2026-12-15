@@ -222,9 +222,7 @@ class AttentionMask:
                     seqlenk_col_limit_r2p = sm90_col_to_r2p_idx(seqlenk_col_limit)
                     mask_r2p_lambda(acc_S_mn, lambda s: r2p_bitmask_below(seqlenk_col_limit_r2p, s))
 
-        elif const_expr(mask_mod is not None):
-            # FlexAttention mask mod. With causal / local the mask_mod still applies: the
-            # causal / local branch below masks the same scores on top (as apply_mask_sm100 does).
+        elif const_expr(mask_mod is not None):  # FlexAttention mask mod
             nrow = const_expr(cute.size(tScS_mn.shape[0]))
             ncol = const_expr(cute.size(tScS_mn.shape[1]))
             has_fastdiv = const_expr(

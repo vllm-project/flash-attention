@@ -286,6 +286,7 @@ def _run_mask_test(
     use_block_sparsity,
     needs_backward=False,
     use_autograd=False,
+    causal=False,
 ):
     torch.manual_seed(42)
 
@@ -341,10 +342,24 @@ def _run_mask_test(
             return original_flex_mask(b, h, q_idx, kv_idx, bias)
 
         aux_tensors_arg = [bias]
-    causal = False
 
     if causal and seqlen_k < seqlen_q:
         pytest.skip("causal masking requires seqlen_k >= seqlen_q")
+
+    # The block-sparse tensors come from the mask_mod alone; the references use its
+    # intersection with causal / the window (bottom-right aligned).
+    ref_mask_flex = mask_mod_flex
+    if causal or window_left is not None or window_right is not None:
+        offset = seqlen_k - seqlen_q
+        right = 0 if causal else window_right
+
+        def ref_mask_flex(b, h, q_idx, kv_idx):
+            keep = mask_mod_flex(b, h, q_idx, kv_idx)
+            if right is not None:
+                keep = keep & (kv_idx <= q_idx + offset + right)
+            if window_left is not None:
+                keep = keep & (kv_idx >= q_idx + offset - window_left)
+            return keep
 
     tensors = create_tensors(
         batch_size, seqlen_q, seqlen_k, nheads, nheads_kv, headdim, headdim_v, dtype
@@ -491,8 +506,8 @@ def _run_mask_test(
     }
 
     block_size = (tile_m, tile_n)
-    out_ref_fp32 = compute_reference_flex_attn(tensors_fp32, mask_mod_flex, block_size)
-    out_ref = compute_reference_flex_attn(tensors, mask_mod_flex, block_size)
+    out_ref_fp32 = compute_reference_flex_attn(tensors_fp32, ref_mask_flex, block_size)
+    out_ref = compute_reference_flex_attn(tensors, ref_mask_flex, block_size)
     out_pt = out_ref.clone()
     fwd_atol = 2 * (out_ref_fp32 + 0.3 - 0.3 - out_ref_fp32).abs().max().item()
     rtol = 2
@@ -538,7 +553,7 @@ def _run_mask_test(
 
         # Create block_mask for flex reference
         flex_block_mask = create_block_mask(
-            mask_mod_flex, batch_size, nheads, seqlen_q, seqlen_k,
+            ref_mask_flex, batch_size, nheads, seqlen_q, seqlen_k,
             device="cuda", BLOCK_SIZE=(tile_m, tile_n),
         )
 
@@ -550,7 +565,8 @@ def _run_mask_test(
             dq_cute, dk_cute, dv_cute = run_cute_mask_bwd(
                 q, k, v, out_cute, lse_cute, grad_out, mask_mod_cute,
                 block_sparse_mask_bwd=block_sparse_mask_bwd, tile_m=tile_m, tile_n=tile_n,
-                aux_tensors=aux_tensors_arg,
+                aux_tensors=aux_tensors_arg, causal=causal,
+                window_size_left=window_left, window_size_right=window_right,
             )
         _, dq_ref_fp32, dk_ref_fp32, dv_ref_fp32 = run_flex_reference_bwd(
             q, k, v, flex_block_mask, grad_out, dtype=torch.float32
@@ -802,6 +818,37 @@ def test_static_masks(
         tile_n=tile_n,
         use_block_sparsity=use_block_sparsity,
         needs_backward=True,
+    )
+
+
+@pytest.mark.parametrize("use_block_sparsity", [False, True])
+@pytest.mark.parametrize(
+    "causal,window_left,window_right", [(True, None, None), (False, 16, 0), (True, 24, None)]
+)
+def test_mask_mod_with_causal_and_window(causal, window_left, window_right, use_block_sparsity):
+    """The mask_mod applies together with causal / local masking.
+
+    tile_n=112 puts the 128-wide diagonal blocks across tile boundaries, so the mask_mod
+    rejects keys inside tiles that causal / the window keep (SM100 only supports 128x128).
+    """
+    _run_mask_test(
+        seqlen_q=256,
+        seqlen_k=256,
+        nheads=2,
+        kv_mode="mha",
+        headdim=128,
+        dtype=torch.bfloat16,
+        mask_name="block_diagonal",
+        window_size=None,
+        window_left=window_left,
+        window_right=window_right,
+        tile_m=128,
+        tile_n=128 if COMPUTE_CAPABILITY == 10 else 112,
+        use_block_sparsity=use_block_sparsity,
+        # Backward on SM90 only: SM80 / SM120 have no mask_mod backward, and the SM100
+        # backward does not compose a mask_mod with causal / local yet.
+        needs_backward=COMPUTE_CAPABILITY == 9,
+        causal=causal,
     )
 
 

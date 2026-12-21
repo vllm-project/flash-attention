@@ -155,6 +155,7 @@ public:
         int const* const num_splits_dynamic_ptr = nullptr;
         int const* const varlen_batch_idx_ptr = nullptr;
         int* const semaphore_to_reset = nullptr;
+        bool preserve_single_split_bits = false;
     };
 
     // Kernel entry point API
@@ -176,6 +177,7 @@ public:
         int const* const num_splits_dynamic_ptr = nullptr;
         int const* const varlen_batch_idx_ptr = nullptr;
         int* const semaphore_to_reset = nullptr;
+        bool preserve_single_split_bits = false;
     };
 
     // Convert to underlying arguments. In this case, a simple copy for the aliased type.
@@ -200,7 +202,8 @@ public:
             args.seqused,
             args.num_splits_dynamic_ptr,
             args.varlen_batch_idx_ptr,
-            args.semaphore_to_reset
+            args.semaphore_to_reset,
+            args.preserve_single_split_bits
         };
     }
 
@@ -670,15 +673,24 @@ public:
 
             #pragma unroll
             for (int m = 0; m < size<1>(tOrOpartial); ++m) {
+                int const max_valid_m = sMaxValidSplit[get<0>(tOcO(_0{}, m, _0{}))];
                 if (tObidh(m) >= 0 && scale(m) > 0.f) {
                     #pragma unroll
                     for (int k = 0; k < size<2>(tOrOpartial); ++k) {
                         if (Is_even_K || tOpO(k)) {
                             Tensor rOpartial = make_tensor_like<float>(tOrOpartial(_, m, k));
                             flash::convert_type_out(tOrOpartial(_, m, k), rOpartial);
-                            #pragma unroll
-                            for (int i = 0; i < size<0>(tOrOpartial); ++i) {
-                                tOrO(i, m, k) += scale(m) * rOpartial[i];
+                            if (params.preserve_single_split_bits && max_valid_m == 0 && s == 0) {
+                                // Fixed-stride P=D: preserve exact bit pattern (e.g. -0.0f) when only split 0 is valid.
+                                #pragma unroll
+                                for (int i = 0; i < size<0>(tOrOpartial); ++i) {
+                                    tOrO(i, m, k) = rOpartial[i];
+                                }
+                            } else {
+                                #pragma unroll
+                                for (int i = 0; i < size<0>(tOrOpartial); ++i) {
+                                    tOrO(i, m, k) += scale(m) * rOpartial[i];
+                                }
                             }
                         }
                     }

@@ -25,8 +25,8 @@ struct BlockMN {
         if constexpr (Is_local) {
             int m_idx_min = m_block * kBlockM;
             if (PackGQA) { m_idx_min = qhead_per_khead_divmod.divide(m_idx_min); }
-            // unlike previously, we don't divide by kBlockN because we want offset for seqlen_k
-            n_offset = std::max(int(0), m_idx_min + seqlen_k - seqlen_q - window_size_left);
+            // Round down to kBlockN so the K blocks do not depend on where the query chunk starts
+            n_offset = std::max(int(0), m_idx_min + seqlen_k - seqlen_q - window_size_left) / kBlockN * kBlockN;
             // Subtract n_offset from seqlen_k for subsequent calculations such as n_block_max
             // This is the actual seqlen_k processed for this m_block
             seqlen_k -= n_offset;

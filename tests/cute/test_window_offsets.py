@@ -99,6 +99,7 @@ def test_window_offsets_backward(window):
     ],
     ids=str,
 )
+@pytest.mark.skip(reason="vLLM fork keeps causal and window_size alongside mask_mod (#155)")
 @pytest.mark.parametrize("mask_mod", [cute_causal_mask, cute_block_diagonal_mask])
 @maybe_fake_tensor_mode(USE_FAKE_TENSOR)
 def test_mask_mod_overrides_causal_and_window(mask_mod, extra):

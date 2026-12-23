@@ -95,6 +95,7 @@ class FlashAttentionForwardCombine:
         k_block_size,
         log_max_splits,
         num_threads,
+        split_groups: int = 0,
     ) -> bool:
         """Check if the kernel can be implemented with the given parameters."""
         if dtype not in [
@@ -117,9 +118,13 @@ class FlashAttentionForwardCombine:
             return False
         if (tile_m * max_splits) % num_threads != 0:
             return False
-        # The O_partial copy gives each thread 128 bits of one row, so num_threads must cover
-        # exactly tile_m rows of k_block_size elements (sO, sLSE and sMaxValidSplit hold tile_m rows).
-        if tile_m * k_block_size * dtype_partial.width != num_threads * 128:
+        # The O_partial copy gives each thread 128 bits of one row, so each split group (or all
+        # num_threads when split_groups == 0) must cover exactly tile_m rows of k_block_size
+        # elements (sO, sLSE and sMaxValidSplit hold tile_m rows).
+        groups = split_groups if split_groups > 0 else 1
+        if num_threads % groups != 0:
+            return False
+        if tile_m * k_block_size * dtype_partial.width != (num_threads // groups) * 128:
             return False
         return True
 
@@ -134,7 +139,8 @@ class FlashAttentionForwardCombine:
         )
         gmem_threads_per_row = k_block_gmem // async_copy_elems
         assert self.num_threads % gmem_threads_per_row == 0
-        assert self.num_threads // gmem_threads_per_row == self.tile_m
+        if self.split_groups == 0:
+            assert self.num_threads // gmem_threads_per_row == self.tile_m
 
         # Async copy atom for O partial load
         atom_async_copy_partial = cute.make_copy_atom(

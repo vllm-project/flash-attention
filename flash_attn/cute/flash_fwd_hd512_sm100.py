@@ -1137,7 +1137,9 @@ class FlashAttentionForwardHd512Sm100(FlashAttentionMLAForward1CtaSm100):
                     stage_v = v_state.index
                     pipeline_V.producer_acquire(v_state)
                     full_bar_v = pipeline_V.producer_get_barrier(v_state)
-                    desc_kwargs = {"tma_desc_ptr": v_desc_ptr} if const_expr(self.ragged_tma_V) else {}
+                    desc_kwargs = (
+                        {"tma_desc_ptr": v_desc_ptr} if const_expr(self.ragged_tma_V) else {}
+                    )
                     for p in cutlass.range_constexpr(self.num_kv_parts):
                         src_v = (
                             tVgV[None, n_block, p]
@@ -1748,7 +1750,9 @@ class FlashAttentionForwardHd512Sm100(FlashAttentionMLAForward1CtaSm100):
                     aux_data,
                 )
                 tSrS_t2r[j] = (
-                    tSrS_t2r[j] if (keep and q_in_bounds and kv_idx < seqlen.seqlen_k) else -Float32.inf
+                    tSrS_t2r[j]
+                    if (keep and q_in_bounds and kv_idx < seqlen.seqlen_k)
+                    else -Float32.inf
                 )
         elif num_valid < self.tile_n // 2:
             for j in cutlass.range_constexpr(cute.size(tSrS_t2r)):

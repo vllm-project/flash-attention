@@ -113,9 +113,9 @@ def _get_sm100_backend_override() -> Optional[bool]:
 def _get_max_splitkv_partial_bytes_override(default: int) -> Optional[int]:
     """Parse `FLASH_ATTENTION_MAX_SPLITKV_PARTIAL_BYTES` on each call.
 
-        unset, "", or "auto" -> default
-        "0" or "none"        -> None (no cap)
-        "4294967296"         -> 4294967296 (4 GiB)
+    unset, "", or "auto" -> default
+    "0" or "none"        -> None (no cap)
+    "4294967296"         -> 4294967296 (4 GiB)
     """
     raw_value = os.getenv("FLASH_ATTENTION_MAX_SPLITKV_PARTIAL_BYTES")
     if raw_value is None:

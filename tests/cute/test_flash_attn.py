@@ -3691,9 +3691,7 @@ def test_flash_attn_kvcache_fp8_dequant_sm90(num_splits, k_scale, v_scale, mha_t
         max_seqlen_q=seqlen_q,
         max_seqlen_k=seqlen_k,
         num_splits=num_splits,
-        q_descale=None,
-        k_descale=k_descale,
-        v_descale=v_descale,
+        scales=TensorwiseScales(k=k_descale, v=v_descale),
         fp8_kv_dequant=True,
     )
     if is_fake_mode():
@@ -3738,8 +3736,7 @@ def test_flash_attn_kvcache_fp8_mma_v_layout_sm90():
         seqused_k=seqused_k,
         max_seqlen_q=1,
         max_seqlen_k=page_size,
-        k_descale=descale,
-        v_descale=descale,
+        scales=TensorwiseScales(k=descale, v=descale),
         fp8_kv_dequant=True,
     )
     if is_fake_mode():
@@ -3791,8 +3788,7 @@ def test_flash_attn_kvcache_fp8_mma_rejects_unsupported_head_dim_sm90(head_dim):
             seqused_k=seqused_k,
             max_seqlen_q=1,
             max_seqlen_k=64,
-            k_descale=descale,
-            v_descale=descale,
+            scales=TensorwiseScales(k=descale, v=descale),
             fp8_kv_dequant=True,
         )
 
@@ -3809,8 +3805,7 @@ def test_flash_attn_kvcache_fp8_mma_rejects_nonoverlap_sm90():
             seqused_k=seqused_k,
             max_seqlen_q=1,
             max_seqlen_k=64,
-            k_descale=descale,
-            v_descale=descale,
+            scales=TensorwiseScales(k=descale, v=descale),
             fp8_kv_dequant=True,
             intra_wg_overlap=False,
         )
@@ -3830,8 +3825,7 @@ def test_flash_attn_kvcache_fp8_mma_rejects_requires_grad_sm90():
             seqused_k=seqused_k,
             max_seqlen_q=1,
             max_seqlen_k=64,
-            k_descale=descale,
-            v_descale=descale,
+            scales=TensorwiseScales(k=descale, v=descale),
             fp8_kv_dequant=True,
         )
 
@@ -3849,8 +3843,7 @@ def test_flash_attn_kvcache_fp8_mma_rejects_qv_only_sm90():
             seqused_k=seqused_k,
             max_seqlen_q=1,
             max_seqlen_k=64,
-            k_descale=descale,
-            v_descale=descale,
+            scales=TensorwiseScales(k=descale, v=descale),
             fp8_kv_dequant=True,
         )
 
@@ -3873,8 +3866,7 @@ def test_flash_attn_kvcache_fp8_mma_rejects_unsupported_scheduling_sm90(
             seqused_k=seqused_k,
             max_seqlen_q=1,
             max_seqlen_k=64,
-            k_descale=descale,
-            v_descale=descale,
+            scales=TensorwiseScales(k=descale, v=descale),
             fp8_kv_dequant=True,
             **{unsupported_kwarg: unsupported_value},
         )
@@ -3931,8 +3923,7 @@ def test_flash_attn_kvcache_fp8_mma_learnable_sink_gqa_sm90(num_splits):
         max_seqlen_q=seqlen_q,
         max_seqlen_k=seqlen_k,
         num_splits=num_splits,
-        k_descale=k_descale,
-        v_descale=v_descale,
+        scales=TensorwiseScales(k=k_descale, v=v_descale),
         learnable_sink=sink,
         fp8_kv_dequant=True,
     )
@@ -3988,8 +3979,7 @@ def test_flash_attn_varlen_fp8_kv_sink_lse_sm90(case, sink, nheads, num_splits):
         causal=True,
         learnable_sink=sinks,
         num_splits=num_splits,
-        k_descale=ones,
-        v_descale=ones,
+        scales=TensorwiseScales(k=ones, v=ones),
         fp8_kv_dequant=True,
         return_lse=True,
     )
@@ -4029,9 +4019,7 @@ def test_flash_attn_kvcache_fp8_mma_partial_kv_blocks_sm90(seqlen_k):
         seqused_k=seqused_k,
         max_seqlen_q=1,
         max_seqlen_k=seqlen_k,
-        q_descale=None,
-        k_descale=descale,
-        v_descale=descale,
+        scales=TensorwiseScales(k=descale, v=descale),
         fp8_kv_dequant=True,
     )
     if is_fake_mode():
@@ -4059,9 +4047,7 @@ def test_flash_attn_kvcache_fp8_mma_v_only_descale_sm90():
         seqused_k=seqused_k,
         max_seqlen_q=1,
         max_seqlen_k=64,
-        q_descale=None,
-        k_descale=None,
-        v_descale=v_descale,
+        scales=TensorwiseScales(v=v_descale),
         fp8_kv_dequant=True,
     )
     if is_fake_mode():
@@ -4108,8 +4094,7 @@ def test_flash_attn_kvcache_fp8_mma_empty_splitkv_partition_sm90():
         max_seqlen_q=seqlen_q,
         max_seqlen_k=max_seqlen_k,
         num_splits=4,
-        k_descale=k_descale,
-        v_descale=v_descale,
+        scales=TensorwiseScales(k=k_descale, v=v_descale),
         fp8_kv_dequant=True,
     )
     if is_fake_mode():
@@ -4195,8 +4180,7 @@ def test_flash_attn_kvcache_fp8_mma_long_context_splitkv_sm90():
         max_seqlen_q=seqlen_q,
         max_seqlen_k=seqlen_k,
         num_splits=4,
-        k_descale=k_descale,
-        v_descale=v_descale,
+        scales=TensorwiseScales(k=k_descale, v=v_descale),
         fp8_kv_dequant=True,
     )
     if is_fake_mode():
@@ -4341,8 +4325,7 @@ def test_flash_attn_kvcache_fp8_mma_dynamic_causal_mixed_batch_sm90(num_splits):
             max_seqlen_q=seqlen_q,
             max_seqlen_k=seqlen_k,
             num_splits=num_splits,
-            k_descale=k_descale,
-            v_descale=v_descale,
+            scales=TensorwiseScales(k=k_descale, v=v_descale),
             fp8_kv_dequant=True,
         )
         if not is_fake_mode():
@@ -4406,8 +4389,7 @@ def test_flash_attn_kvcache_fp8_mma_large_q_sm90(q_magnitude):
         seqused_k=seqused_k,
         max_seqlen_q=seqlen_q,
         max_seqlen_k=seqlen_k,
-        k_descale=k_descale,
-        v_descale=v_descale,
+        scales=TensorwiseScales(k=k_descale, v=v_descale),
         fp8_kv_dequant=True,
     )
     if is_fake_mode():
@@ -4467,9 +4449,7 @@ def test_flash_attn_kvcache_fp8_qkv_sm90(num_splits, local, page_size, d, mha_ty
         max_seqlen_q=seqlen_q,
         max_seqlen_k=seqlen_k,
         num_splits=num_splits,
-        q_descale=q_descale,
-        k_descale=k_descale,
-        v_descale=v_descale,
+        scales=TensorwiseScales(q_descale, k_descale, v_descale),
     )
     if is_fake_mode():
         return
@@ -4690,9 +4670,7 @@ def test_flash_attn_fp8_qkv_descales_sm90(descale_layout, out_dtype):
         k,
         v,
         causal=True,
-        q_descale=descales[0],
-        k_descale=descales[1],
-        v_descale=descales[2],
+        scales=TensorwiseScales(descales[0], descales[1], descales[2]),
         out_dtype=out_dtype,
     )
     if is_fake_mode():

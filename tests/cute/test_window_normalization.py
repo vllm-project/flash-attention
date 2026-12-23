@@ -29,5 +29,6 @@ def test_window_normalization(causal, left, right, expected):
 
 
 def test_mask_mod_preserves_window():
+    # The vLLM fork keeps causal and window_size active alongside mask_mod (#155).
     mask_mod = object()
-    assert _resolve_causal_local_window(True, -1, 0, mask_mod) == (False, False, -1, 0)
+    assert _resolve_causal_local_window(True, -1, 0, mask_mod) == (True, False, None, None)

@@ -5016,7 +5016,7 @@ def flash_attn_func(
         None or -1 on a side means unbounded, so (-1, 0) is causal. Any other negative value is
         an offset, e.g. (3, -2) selects [i - 3, i - 2] for sq = sk; a window may be empty.
         causal=True replaces the right side with 0 (it does not intersect with it).
-        A mask_mod replaces both causal and window_size, in the forward and in the backward.
+        A mask_mod is kept alongside causal and window_size in this fork (#155).
 
     block_sparse_tensors / block_sparse_tensors_bwd: in training (autograd backward),
         supplying only one direction's block lists without a mask_mod raises ValueError
@@ -5367,7 +5367,7 @@ def _compile_fwd_combine(
     )
     if not fa_combine.can_implement(
         dtype, dtype_partial, head_dim, tile_m, k_block_size, log_max_splits,
-        num_threads=256,
+        num_threads=256, split_groups=split_groups,
     ):
         raise RuntimeError(
             "FlashAttention combine kernel cannot be implemented with given parameters"

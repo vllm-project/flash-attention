@@ -8,6 +8,7 @@ not normalized. Selection must not read tensor contents, synchronize CUDA, or
 allocate device memory.
 """
 
+import enum
 import math
 from dataclasses import dataclass, replace
 from functools import lru_cache
@@ -63,8 +64,14 @@ class FwdConfig:
     use_swapab selects the SM100/SM103 SwapAB decode kernel (flash_fwd_decode_sm100.py), where
     tile_m is the query-head tile and only num_splits is tunable; see SwapABPolicy.config. The
     SwapAB kernel sizes its own SMEM stages, so its configs carry the neutral layout.
+    use_dynamic_varlen runs SM100 varlen on DynamicPersistentVarlenScheduler with a semaphore the
+    interface allocates. validate_fwd_config rejects this flag with caller scheduler metadata.
+    A caller-provided tile_count_semaphore selects the same scheduler through
+    has_tile_count_semaphore without the flag. See routes_dynamic_varlen.
     lpt_global orders a 1CTA unsplit dense CLC launch longest-first over the whole problem
     instead of per L2 section; see NOTE [global LPT].
+    split_p_k64, sm_stats_mbarrier, and sm_stats_early are the sm_107 native MXFP8 PV schedule
+    (see Sm107PvTuning); every other forward carries False.
     """
 
     device_capacity: int
@@ -85,8 +92,29 @@ class FwdConfig:
     ex2_emu_start_frg: int
     overlap_sO_sQ: bool
     kv_stage: int
+    # SM100 softmax stats release order; see NOTE [softmax stats release order].
+    sm_stats_cross_stage: bool
     use_swapab: bool = False
+    use_dynamic_varlen: bool = False
     lpt_global: bool = False
+    split_p_k64: bool = False
+    sm_stats_mbarrier: bool = False
+    sm_stats_early: bool = False
+
+    @property
+    def supports_sparse_kv_subtiles(self) -> bool:
+        return self.device_capacity in (8, 10, 11, 12)
+
+
+class PvNormalizer(enum.Enum):
+    """The sum that normalizes native MXFP8 PV's O (BlockScales.pv_normalizer)."""
+
+    ROUNDED_P = "rounded_p"  # the sum of the rounded P consumed by PV
+    FP32 = "fp32"  # the FP32 exponential sum before rounding P
+
+
+# Default cap on automatic SplitKV FP32 partial-output scratch (2 GiB).
+DEFAULT_MAX_SPLITKV_PARTIAL_BYTES: int = 2 << 30
 
 
 class FwdHeuristicInputs(NamedTuple):
@@ -146,6 +174,13 @@ class FwdHeuristicInputs(NamedTuple):
     seqlen_k_capacity: int | None = None
     requires_grad: bool = False  # any input, aux tensors included
     has_aux_scalars: bool = False
+    # MXFP8: "qk" scales E4M3 Q/K with BF16 V; "pv" also scales E4M3 V; None disables it.
+    mxfp8_path: str | None = None
+    # Native PV's normalizer; FP32 requires mxfp8_path == "pv".
+    pv_normalizer: PvNormalizer = PvNormalizer.ROUNDED_P
+    # FLASH_ATTENTION_MAX_SPLITKV_PARTIAL_BYTES: max FP32 partial-output bytes for automatic
+    # SplitKV selection; None disables the cap. Ignored when requested_num_splits is set.
+    max_splitkv_partial_bytes: int | None = DEFAULT_MAX_SPLITKV_PARTIAL_BYTES
     has_output_quant: bool = False
 
     @property
@@ -186,9 +221,48 @@ class FwdHeuristicInputs(NamedTuple):
         return self.head_dim == 256 and self.head_dim_v == 256
 
     @property
+    def is_hdim512(self) -> bool:
+        return self.head_dim == 512 and self.head_dim_v == 512
+
+    @property
     def is_sm90_native_fp8(self) -> bool:
         """E4M3 Q/K/V on SM90; the SM90 FP8-KV dequant path has fp16/bf16 Q."""
         return self.device_capacity == 9 and "float8" in self.dtype
+
+
+def _validate_max_splitkv_partial_bytes(max_bytes: int | None) -> None:
+    if max_bytes is None:
+        return
+
+    if isinstance(max_bytes, bool) or not isinstance(max_bytes, int) or max_bytes <= 0:
+        raise ValueError(
+            f"max_splitkv_partial_bytes must be a positive int or None, got {max_bytes!r}"
+        )
+
+
+def _cap_splits_for_partial_mem(max_splits: int, inputs: FwdHeuristicInputs) -> int:
+    """Clamp `max_splits` so FP32 partial outputs fit in `inputs.max_splitkv_partial_bytes`.
+
+    Example:
+        total_q=32768, num_heads=32, head_dim_v=256 (1 GiB/split)
+            cap = 2 GiB -> min(max_splits, 2)
+            cap = None  -> max_splits
+    """
+    max_bytes = inputs.max_splitkv_partial_bytes
+    if max_bytes is None:
+        return max_splits
+
+    # Match `get_scheduler_metadata`, which only has batch_size * max_seqlen_q,
+    # so both calls pick the same num_splits.
+    num_q_tokens = (
+        inputs.batch_size * inputs.max_seqlen_q
+        if inputs.has_caller_scheduler_metadata
+        else inputs.total_q
+    )
+
+    fp32_bytes = 4
+    bytes_per_split = max(1, num_q_tokens) * inputs.num_heads * inputs.head_dim_v * fp32_bytes
+    return min(max_splits, max(1, max_bytes // bytes_per_split))
 
 
 def num_splits_heuristic(
@@ -209,6 +283,57 @@ def num_splits_heuristic(
     # Sometimes, it's ideal to over-schedule splits for better efficiency.
     # More tiles than SMs means no split, not zero splits.
     return max(1, min(num_sms // total_mblocks, max_splits, num_n_blocks))
+
+
+def _hd512_num_splits_heuristic(
+    total_mblocks: int,
+    num_sms: int,
+    num_n_blocks: int,
+    max_splits: int,
+    *,
+    min_blocks_per_split: int = 4,
+) -> int:
+    """Wave-aware Split-KV heuristic for SM100/103/107 head_dim_v=512 decode.
+
+    - Under-subscribed (total_mblocks <= num_sms): fill up to 1 wave while keeping at least
+      ``min_blocks_per_split`` KV tiles per split (limits combine overhead on small batches).
+    - Tail-wave quantized (total_mblocks > num_sms): when s=1 leaves a small trailing wave
+      (SM efficiency < 0.80) and there is enough K work to amortize the combine launch,
+      search small split counts s in [2, 4] and pick the smallest s that improves the
+      wave-block + combine cost model by a clear margin.
+    """
+    if num_n_blocks <= min_blocks_per_split or total_mblocks == 0:
+        return 1
+    cap = min(max_splits, max(1, num_n_blocks // min_blocks_per_split))
+    if total_mblocks <= num_sms:
+        return max(1, min(num_sms // total_mblocks, cap))
+    base_waves = ceil_div(total_mblocks, num_sms)
+    if total_mblocks / (base_waves * num_sms) >= 0.80 or num_n_blocks < 32:
+        return 1
+    base_cost = base_waves * (num_n_blocks + 3)
+    best_s, best_cost = 1, base_cost
+    for s in range(2, min(5, cap + 1)):
+        cost = ceil_div(total_mblocks * s, num_sms) * (ceil_div(num_n_blocks, s) + 3) + 4 * s
+        # Require a 5% improvement over the current best (and 12% over s=1) to add splits.
+        margin = 0.88 if best_s == 1 else 0.95
+        if cost < best_cost * margin:
+            best_s, best_cost = s, cost
+    return best_s
+
+
+def _sm120_hd512_num_splits(
+    total_mblocks: int,
+    num_sms: int,
+    num_n_blocks: int,
+    max_splits: int = 32,
+    min_blocks_per_split: int = 4,
+) -> int:
+    if num_n_blocks <= min_blocks_per_split or total_mblocks == 0:
+        return 1
+    cap = min(max_splits, max(1, num_n_blocks // min_blocks_per_split))
+    if total_mblocks <= num_sms:
+        return max(1, min(num_sms // total_mblocks, cap))
+    return 1
 
 
 def fixed_seqlen_k_num_splits(inputs: FwdHeuristicInputs) -> int:
@@ -278,14 +403,10 @@ def select_sm90_tile(
         return 64, 64, False, True
 
 
-def fit_sm90_tile_to_block_sparsity(
+def fit_tile_to_block_sparsity(
     tile_m: int, tile_n: int, sparse_block_size_q: int, sparse_block_size_kv: int
 ) -> tuple[int, int]:
-    """Shrink SM90 forward tiles to fit explicit sparse blocks.
-
-    Sparse Q blocks may span multiple M tiles, but SM90 requires tile_n to match the
-    sparse KV block. Unsupported sizes are rejected by normalize_block_sparse_config.
-    """
+    """Shrink forward tiles to fit explicit sparse blocks; normalization checks divisibility."""
     if sparse_block_size_q % tile_m != 0 and sparse_block_size_q % 64 == 0:
         tile_m = 64
     if sparse_block_size_kv < tile_n and sparse_block_size_kv % 16 == 0:
@@ -427,6 +548,12 @@ SM100_FP8_TUNING = {
     # (0.94x), hence keyed on is_causal=True only.
     (False, True, 128, False): {"ex2_emu_freq": 8, "ex2_emu_start_frg": 1},
 }
+# BF16-only overrides of the SM100_TUNING register fields; non-TMA paged KV keeps its own budget.
+SM100_BF16_TUNING = {
+    # The shared 184/80 split is spill-free for both dtypes, but BF16 is faster on B200 with more
+    # softmax registers (192/64). FP16 keeps the shared 184/80 entry.
+    (True, False, 128, False): {"num_regs_softmax": 192, "num_regs_correction": 64},
+}
 # head_dim_padded < 96, keyed by paged non-TMA KV.
 SM100_SMALL_HDIM_REGISTERS = {
     False: Sm100Registers(softmax=200, correction=64, other=48),
@@ -435,6 +562,121 @@ SM100_SMALL_HDIM_REGISTERS = {
 SM100_FP8_SMALL_HDIM_REGISTERS = {
     False: Sm100Registers(softmax=168, correction=96, other=80),
     True: Sm100Registers(softmax=152, correction=96, other=112),
+}
+
+
+class PvFp32Tuning(NamedTuple):
+    """sm_100/sm_103 scheduling for native MXFP8 PV with the "fp32" normalizer."""
+
+    registers: Sm100Registers | None = None  # None: native-PV split
+    ex2_emu_freq: int = 0
+
+
+# Keyed by arch, then (head_dim_padded, is_causal); missing keys keep the defaults. sm_107 is tuned
+# in SM107_MXFP8_PV_TUNING. select_ex2_emu reads ex2_emu_freq.
+MXFP8_PV_FP32_TUNING = {
+    # Only the FP32 normalizer may emulate exp2 (see select_ex2_emu). The hd128 register splits are
+    # the spill-free ones.
+    "sm_100": {
+        (128, False): PvFp32Tuning(Sm100Registers(176, 64, 96), ex2_emu_freq=8),
+        (128, True): PvFp32Tuning(Sm100Registers(192, 64, 64), ex2_emu_freq=8),
+        (64, False): PvFp32Tuning(ex2_emu_freq=8),
+        (64, True): PvFp32Tuning(ex2_emu_freq=8),
+    },
+    # The "rounded_p" registers are already the best choice.
+    "sm_103": {},
+}
+
+
+class Sm107PvTuning(NamedTuple):
+    """Default sm_107 native-PV register, schedule, and shared-memory choices.
+
+    These choices preserve the arithmetic; missing tuning rows use the field defaults.
+    """
+
+    # None keeps the generic FP8 split.
+    registers: Sm100Registers | None = None
+    # Split P arrival at the K=64 instruction boundary: PV issues its first MMA on the first 64
+    # keys of P while the softmax warps still store the rest.
+    split_p: bool = False
+    # Signal the softmax -> correction stats with the pipeline_sm_stats mbarrier instead of the
+    # per-warp named barriers.
+    stats_mbarrier: bool = False
+    # Keep P's exponentials dependent on acc_scale so its computation cannot trail them,
+    # allowing earlier publication to the correction warps.
+    early_stats: bool = False
+    # Budget for Q/O, fixed scale storage, and the K/V ring; None uses the generic budget.
+    # Causal native PV sizes K/V slots for BF16 V on diagonal blocks.
+    smem_budget_kib: int | None = None
+
+
+# Keyed by (pv_normalizer, head_dim_padded, is_causal); missing keys use the defaults.
+# "rounded_p" has no softmax-side quantized row sum (pv_ones_acc_sum), hence its own spill-free
+# register splits.
+SM107_MXFP8_PV_TUNING = {
+    (PvNormalizer.ROUNDED_P, 128, False): Sm107PvTuning(
+        Sm100Registers(192, 80, 48), stats_mbarrier=True, early_stats=True
+    ),
+    (PvNormalizer.ROUNDED_P, 128, True): Sm107PvTuning(
+        Sm100Registers(184, 80, 64), stats_mbarrier=True, early_stats=True, smem_budget_kib=288
+    ),
+    (PvNormalizer.ROUNDED_P, 64, False): Sm107PvTuning(Sm100Registers(176, 96, 64)),
+    (PvNormalizer.ROUNDED_P, 64, True): Sm107PvTuning(Sm100Registers(184, 72, 72)),
+    (PvNormalizer.FP32, 128, False): Sm107PvTuning(Sm100Registers(168, 96, 80), split_p=True),
+    (PvNormalizer.FP32, 128, True): Sm107PvTuning(
+        split_p=True, stats_mbarrier=True, early_stats=True, smem_budget_kib=288
+    ),
+    (PvNormalizer.FP32, 64, False): Sm107PvTuning(Sm100Registers(168, 96, 80), stats_mbarrier=True),
+    (PvNormalizer.FP32, 64, True): Sm107PvTuning(Sm100Registers(192, 64, 64), stats_mbarrier=True),
+}
+# NOTE [softmax stats release order]
+# The SM100 correction warpgroup frees softmax stage s's pipeline_sm_stats slot in either order:
+# - Same-stage (default): right after reading scale[s].
+# - Cross-stage (FwdConfig.sm_stats_cross_stage): after rescaling the other stage's O (its own O
+#   when q_stage == 1).
+# Both are correct: one release per acquire, with O guarded by pipeline_s_p_o.
+# Only the schedule changes.
+#
+# With two Q stages, cross-stage can keep the softmax warpgroups about half a step apart, so
+# their exp2 bursts alternate on the MUFU they share per SM sub-partition. Near the MUFU
+# throughput limit, aligned bursts stall on MUFU. The table does not key on q_stage, so a
+# one-stage config in a listed cell also uses cross-stage.
+# _SM_STATS_CROSS_STAGE lists configs where cross-stage measured faster;
+# everything else uses same-stage.
+# Provenance: B200/B300 release-order A/B on tree f24c8a53 (workload in PR #3017).
+# Explicit pacing via s0_s1_barrier was slower, so cross-stage provides the pacing.
+# S ping-pong keeps its own order (same slot, after the O rescale).
+# Table key: (path, head_dim_padded, is_causal, is_varlen_q) -> arch families.
+_SM_STATS_CROSS_STAGE = {
+    ("bf16", 64, False, False): ("sm_100",),
+    ("bf16", 64, True, False): ("sm_103", "sm_107"),
+    ("bf16", 64, True, True): ("sm_100",),
+    ("bf16", 96, False, False): ("sm_100", "sm_103", "sm_107"),
+    ("bf16", 96, False, True): ("sm_100", "sm_107"),
+    ("bf16", 128, False, False): ("sm_100",),
+    ("bf16", 128, False, True): ("sm_100",),
+    ("bf16", 128, True, True): ("sm_100",),
+    ("bf16", 192, False, True): ("sm_100",),
+    ("bf16", 192, True, True): ("sm_100",),
+    ("fp16", 64, False, False): ("sm_100",),
+    ("fp16", 64, True, False): ("sm_100", "sm_103", "sm_107"),
+    ("fp16", 96, False, False): ("sm_103", "sm_107"),
+    ("fp16", 96, False, True): ("sm_103",),
+    ("fp16", 96, True, False): ("sm_107",),
+    ("fp16", 96, True, True): ("sm_103",),
+    ("fp16", 128, False, True): ("sm_100",),
+    ("fp16", 128, True, True): ("sm_100",),
+    ("fp16", 192, False, False): ("sm_100",),
+    ("fp16", 192, False, True): ("sm_100",),
+    ("fp8", 64, False, False): ("sm_100",),
+    ("fp8", 64, True, False): ("sm_100",),
+    ("fp8", 96, False, False): ("sm_100",),
+    ("fp8", 96, True, False): ("sm_100",),
+    ("mxfp8_qk", 64, True, False): ("sm_103", "sm_107"),
+    ("mxfp8_pv", 64, True, False): ("sm_100",),
+    ("mxfp8_pv_fp32", 64, False, False): ("sm_103", "sm_107"),
+    ("mxfp8_pv_fp32", 64, True, False): ("sm_107",),
+    ("mxfp8_pv_fp32", 128, False, False): ("sm_100", "sm_107"),
 }
 # === END SM100 TUNING KNOBS ===
 
@@ -449,6 +691,90 @@ def sm100_is_sm103_family(device_arch: int) -> bool:
     return device_arch // 10 == 10 and device_arch % 10 >= 3
 
 
+def sm100_arch_family(device_arch: int) -> str:
+    """Tuning-table arch family: "sm_107", "sm_103", or "sm_100" (also SM110)."""
+    if device_arch // 10 == 10 and device_arch % 10 >= 7:
+        return "sm_107"
+    return "sm_103" if sm100_is_sm103_family(device_arch) else "sm_100"
+
+
+def tuning_path(inputs: FwdHeuristicInputs) -> str:
+    """Tuning-table path: the MXFP8 path, else the dtype. Native PV with the FP32 normalizer has
+    its own rows, "mxfp8_pv_fp32"."""
+    if inputs.pv_normalizer is PvNormalizer.FP32:
+        return "mxfp8_pv_fp32"
+    if inputs.mxfp8_path is not None:
+        return f"mxfp8_{inputs.mxfp8_path}"
+    dtype = inputs.dtype
+    return "fp8" if "float8" in dtype else "fp16" if dtype == "torch.float16" else "bf16"
+
+
+def has_fp8_pv(inputs: FwdHeuristicInputs) -> bool:
+    """Whether P and V are FP8. The FP8 register splits and exp2 tuning follow V: MXFP8 QK keeps
+    BF16 V and P."""
+    return "float8" in inputs.dtype and inputs.mxfp8_path != "qk"
+
+
+def select_sm_stats_cross_stage(inputs: FwdHeuristicInputs, *, use_s_ping_pong: bool) -> bool:
+    """See NOTE [softmax stats release order]."""
+    if inputs.device_capacity not in (10, 11) or use_s_ping_pong:
+        return False
+    key = (tuning_path(inputs), inputs.head_dim_padded, inputs.causal, inputs.is_varlen_q)
+    return sm100_arch_family(inputs.device_arch) in _SM_STATS_CROSS_STAGE.get(key, ())
+
+
+def mxfp8_pv_fp32_tuning(inputs: FwdHeuristicInputs) -> PvFp32Tuning:
+    """The MXFP8_PV_FP32_TUNING row of a "fp32" native-PV call; defaults otherwise."""
+    if inputs.pv_normalizer is not PvNormalizer.FP32:
+        return PvFp32Tuning()
+    family = sm100_arch_family(inputs.device_arch)
+    key = (inputs.head_dim_padded, inputs.causal)
+    return MXFP8_PV_FP32_TUNING.get(family, {}).get(key, PvFp32Tuning())
+
+
+def sm107_pv_tuning(inputs: FwdHeuristicInputs) -> Sm107PvTuning:
+    """The SM107_MXFP8_PV_TUNING row of sm_107 native PV; defaults (no row) elsewhere."""
+    if sm100_arch_family(inputs.device_arch) != "sm_107" or not sm100_native_pv(inputs):
+        return Sm107PvTuning()
+    return SM107_MXFP8_PV_TUNING.get(
+        (inputs.pv_normalizer, inputs.head_dim_padded, inputs.causal), Sm107PvTuning()
+    )
+
+
+def select_sm107_pv_schedule(inputs: FwdHeuristicInputs) -> dict[str, bool]:
+    """FwdConfig's sm_107 native PV schedule fields, all False elsewhere."""
+    tuning = sm107_pv_tuning(inputs)
+    return dict(
+        split_p_k64=tuning.split_p,
+        sm_stats_mbarrier=tuning.stats_mbarrier,
+        sm_stats_early=tuning.early_stats,
+    )
+
+
+def select_mxfp8_pv_registers(inputs: FwdHeuristicInputs, *, q_stage: int) -> Sm100Registers | None:
+    """Native MXFP8 PV register split; None keeps the FP8 split."""
+    family = sm100_arch_family(inputs.device_arch)
+    if family == "sm_107":
+        return sm107_pv_tuning(inputs).registers
+    if fp32_registers := mxfp8_pv_fp32_tuning(inputs).registers:
+        return fp32_registers
+    rounded_p = inputs.pv_normalizer is PvNormalizer.ROUNDED_P
+    if rounded_p and q_stage == 2 and inputs.head_dim_padded >= 96:
+        # The ones MMA (pv_ones_step_sum) adds register pressure outside the softmax warps: hd128
+        # splits with the fewest spills under the extra MMA-warp pressure.
+        return Sm100Registers(176, 80, 80) if inputs.causal else Sm100Registers(176, 64, 96)
+    # The MMA warp also issues the PV scale copies and the split-P wait. It spills with the
+    # 48 registers of the hd128 default, and on sm_103 the persistent non-causal loop
+    # needs 80 (causal uses a single-tile scheduler, or CLC with its own split).
+    if family == "sm_103" and not inputs.causal:
+        softmax, correction = 168, 96
+    elif inputs.head_dim_padded >= 96:
+        softmax, correction = 184, 80
+    else:
+        softmax, correction = 192, 64
+    return Sm100Registers(softmax, correction, 512 - softmax * 2 - correction)
+
+
 def select_sm100_registers(
     inputs: FwdHeuristicInputs, *, tile_n: int, q_stage: int, use_2cta_instrs: bool
 ) -> Sm100Registers:
@@ -460,7 +786,11 @@ def select_sm100_registers(
         head_dim_padded,
         sm100_is_sm103_family(inputs.device_arch),
     )
-    is_fp8 = "float8" in inputs.dtype
+    is_fp8 = has_fp8_pv(inputs)
+    if sm100_native_pv(inputs) and (
+        pv_registers := select_mxfp8_pv_registers(inputs, q_stage=q_stage)
+    ):
+        return pv_registers
     if head_dim_padded < 96:
         small = SM100_FP8_SMALL_HDIM_REGISTERS if is_fp8 else SM100_SMALL_HDIM_REGISTERS
         return small[paged_kv_non_tma]
@@ -469,6 +799,8 @@ def select_sm100_registers(
         softmax, correction = fp8_tune["num_regs_softmax"], fp8_tune["num_regs_correction"]
         return Sm100Registers(softmax, correction, 512 - softmax * 2 - correction)
     tune = SM100_TUNING.get(key, {})
+    if inputs.dtype == "torch.bfloat16":
+        tune = {**tune, **SM100_BF16_TUNING.get(key, {})}
     if paged_kv_non_tma:
         softmax, correction = 184, 64
     elif "num_regs_softmax" in tune:
@@ -496,10 +828,15 @@ def select_ex2_emu(inputs: FwdHeuristicInputs, *, use_2cta_instrs: bool) -> tupl
     is_sm103 = sm100_is_sm103_family(inputs.device_arch)
     key = (use_2cta_instrs, inputs.causal, head_dim_padded, is_sm103)
     tune = SM100_TUNING.get(key, {})
-    fp8_tune = SM100_FP8_TUNING.get(key, {}) if "float8" in inputs.dtype else {}
+    fp8_tune = SM100_FP8_TUNING.get(key, {}) if has_fp8_pv(inputs) else {}
     if "ex2_emu_freq" in fp8_tune:
         tune = {**tune, **fp8_tune}
     start_frg = tune.get("ex2_emu_start_frg", 1)
+    if sm100_native_pv(inputs):
+        # "rounded_p" keeps MUFU.EX2: polynomial exp2 can cross E4M3 rounding boundaries.
+        # "fp32" permits emulation according to its tuning row.
+        freq = mxfp8_pv_fp32_tuning(inputs).ex2_emu_freq
+        return (freq, start_frg) if freq else (0, 0)
     if "ex2_emu_freq" in tune:
         enabled = tune["ex2_emu_freq"] > 0
     else:
@@ -631,6 +968,24 @@ def validate_registers(config: "FwdConfig", inputs: FwdHeuristicInputs) -> None:
         raise ValueError(f"Register split {registers} exceeds 512 per thread (uses {budget})")
 
 
+# Per-CTA opt-in limit for the SM80-style forward on these architectures.
+_SM80_FWD_99KIB_ARCHS = (86, 89, 120, 121)
+_SM80_FWD_99KIB_SMEM_BYTES = 99 * 1024
+
+
+def sm80_fwd_smem_bytes(inputs: FwdHeuristicInputs, *, tile_m: int, tile_n: int) -> int:
+    """Dynamic SMEM bytes for the one-stage, 16-bit SM80-style forward launch."""
+    qk_row_bytes = inputs.head_dim_padded * 2
+    vo_row_bytes = inputs.head_dim_v_padded * 2
+    qkv_bytes = (
+        round_up(tile_m * qk_row_bytes, 1024)
+        + round_up(tile_n * qk_row_bytes, 1024)
+        + round_up(tile_n * vo_row_bytes, 1024)
+    )
+    # The epilogue reuses the allocation, but O can be larger than Q/K/V combined.
+    return max(qkv_bytes, tile_m * vo_row_bytes)
+
+
 def select_initial_fwd_tile(inputs: FwdHeuristicInputs) -> tuple[int, int, bool, bool]:
     """Resolve tile and SM90-specific flags before shape-dependent policies."""
     tile_m, tile_n, mma_pv_is_rs, intra_wg_overlap = 128, 128, False, False
@@ -648,18 +1003,57 @@ def select_initial_fwd_tile(inputs: FwdHeuristicInputs) -> tuple[int, int, bool,
                 inputs.local,
                 inputs.sparse_q_block_size,
             )
-            if inputs.sparse_q_block_size is not None and inputs.sparse_kv_block_size is not None:
-                tile_m, tile_n = fit_sm90_tile_to_block_sparsity(
-                    tile_m,
-                    tile_n,
-                    inputs.sparse_q_block_size,
-                    inputs.sparse_kv_block_size,
-                )
-        case 12 if inputs.head_dim > 64:
-            # SM120 has 99 KB SMEM: 128×128 is preferred for D<=64, and 128×64
-            # avoids the occupancy loss from a 96 KB tile for larger head dimensions.
-            tile_n = 64
+        case 12:
+            tile_n = 64 if inputs.head_dim > 64 else 128
+            # These tiles were tuned for equal-width heads.
+            if (
+                inputs.dtype in ("torch.float16", "torch.bfloat16")
+                and inputs.head_dim == inputs.head_dim_v <= 256
+            ):
+                if inputs.head_dim > 64:
+                    tile_m, tile_n = 64, 64
+                elif inputs.causal:
+                    tile_m, tile_n = 64, 128
+                else:
+                    tile_m, tile_n = 128, 64
 
+    if (
+        inputs.device_capacity in (8, 9, 12)
+        and inputs.sparse_q_block_size is not None
+        and inputs.sparse_kv_block_size is not None
+    ):
+        tile_m, tile_n = fit_tile_to_block_sparsity(
+            tile_m, tile_n, inputs.sparse_q_block_size, inputs.sparse_kv_block_size
+        )
+    # Flattened varlen metadata has one entry per Q tile and cannot split a Q block.
+    fixed_sparse_m = (
+        inputs.device_capacity in (8, 12)
+        and inputs.has_cu_seqlens_q
+        and inputs.sparse_q_block_size in (64, 128)
+        and inputs.sparse_kv_block_size is not None
+    )
+    if fixed_sparse_m:
+        tile_m = inputs.sparse_q_block_size
+    if (
+        inputs.device_arch in _SM80_FWD_99KIB_ARCHS
+        and sm80_fwd_smem_bytes(inputs, tile_m=tile_m, tile_n=tile_n) > _SM80_FWD_99KIB_SMEM_BYTES
+    ):
+        if fixed_sparse_m:
+            for n in range(tile_n - 16, 0, -16):
+                if (
+                    inputs.sparse_kv_block_size % n == 0
+                    and sm80_fwd_smem_bytes(inputs, tile_m=tile_m, tile_n=n)
+                    <= _SM80_FWD_99KIB_SMEM_BYTES
+                ):
+                    tile_n = n
+                    break
+        else:
+            # 64x64 fits up to 256 channels per head. Keep any smaller sparse tile.
+            tile_m, tile_n = min(tile_m, 64), min(tile_n, 64)
+    if inputs.device_capacity in (8, 12) and inputs.sparse_kv_block_size is not None:
+        # Every selected logical KV block must contain whole kernel tiles.
+        tile_n = math.gcd(tile_n, inputs.sparse_kv_block_size)
+    # Apply requests after fitting the default; validation rejects oversized explicit tiles.
     if inputs.requested_tile_m is not None:
         tile_m = inputs.requested_tile_m
     if inputs.requested_tile_n is not None:
@@ -683,13 +1077,19 @@ def default_pack_gqa(inputs: FwdHeuristicInputs) -> bool:
     """Resolve pack_gqa=None; ``inputs.pack_gqa`` is ignored."""
     if inputs.qhead_per_kvhead == 1:
         return False
-    # hd256 favors 2CTA over cp.async-Q PackGQA.
+    # hd256 favors 2CTA over cp.async-Q PackGQA where 2CTA is possible (is_2cta_eligible: no
+    # seqused_q, 1CTA varlen metadata, 128-token or unpaged KV, not disabled); otherwise an
+    # unpacked tile per query head reads its KV once per head for nothing (#3146). Block
+    # sparsity stays unpacked either way: non-divisible PackGQA faults there.
     prefer_hd256_2cta = (
         inputs.device_capacity in (10, 11)
         and inputs.is_hdim256
         and 128 % inputs.qhead_per_kvhead != 0
         and not inputs.has_seqused_q
         and hd256_2cta_varlen_ok(inputs)
+        and (
+            inputs.page_size in (None, 128) and not inputs.disable_2cta or inputs.use_block_sparsity
+        )
         and (
             inputs.max_seqlen_q > 128
             or (
@@ -702,8 +1102,11 @@ def default_pack_gqa(inputs: FwdHeuristicInputs) -> bool:
 
 
 def hd256_2cta_varlen_ok(inputs: FwdHeuristicInputs) -> bool:
-    """Caller-built varlen scheduler metadata assumes 1CTA tiles."""
-    return not inputs.has_cu_seqlens_q or not inputs.has_caller_scheduler_metadata
+    """Varlen scheduler metadata (caller-built, or a tile semaphore for the dynamic scheduler)
+    assumes 1CTA tiles."""
+    return not inputs.has_cu_seqlens_q or not (
+        inputs.has_caller_scheduler_metadata or inputs.has_tile_count_semaphore
+    )
 
 
 def can_use_tma_o(
@@ -744,6 +1147,7 @@ def can_use_s_ping_pong(
         and not inputs.has_mask_mod
         and not inputs.use_block_sparsity
         and not inputs.has_learnable_sink
+        and inputs.mxfp8_path is None
     )
 
 
@@ -762,6 +1166,8 @@ def is_2cta_eligible(
     )
     return (
         num_splits == 1
+        # The MXFP8 kernel is 1CTA only.
+        and inputs.mxfp8_path is None
         and (not inputs.has_cu_seqlens_q or (inputs.is_hdim256 and hd256_2cta_varlen_ok(inputs)))
         and not inputs.has_seqused_q
         and not inputs.use_block_sparsity
@@ -780,6 +1186,21 @@ def is_2cta_eligible(
     )
 
 
+def prefers_block_sparse_clc(inputs: FwdHeuristicInputs, *, num_splits: int) -> bool:
+    """Whether a block-sparse forward runs CLC by default.
+
+    Block-sparse work per tile is data dependent, so we are as permissive as possible with
+    dynamic scheduling, which measured good performance wins in this setting (GB300, flex
+    block masks at hd 128 and 192/128).
+    """
+    return (
+        inputs.device_capacity == 10
+        and inputs.use_block_sparsity
+        and not inputs.is_varlen
+        and num_splits == 1
+    )
+
+
 def can_use_static_persistent(
     inputs: FwdHeuristicInputs,
     *,
@@ -792,7 +1213,13 @@ def can_use_static_persistent(
     """Whether static persistence supports this tile mapping."""
     if num_splits > 1 or use_clc_scheduler or inputs.has_varlen_q_semaphore:
         return False
-    dense_noncausal = not inputs.causal and not inputs.local and not inputs.is_varlen_q
+    # Block-sparse work per tile is data dependent; see prefers_block_sparse_clc.
+    dense_noncausal = (
+        not inputs.causal
+        and not inputs.local
+        and not inputs.is_varlen_q
+        and not inputs.use_block_sparsity
+    )
     single_m_block = (
         inputs.packed_max_seqlen_q <= q_stage * tile_m
         and (not inputs.has_cu_seqlens_q or inputs.has_max_seqlen_q_hint)
@@ -826,17 +1253,17 @@ def can_use_clc(
 
 # NOTE [causal CLC]
 # CLC amortizes CTA setup across tiles while preserving L2-swizzled LPT order
-# (clc_late_claim). The benefit depends on dtype, head dimension, and architecture, so this
-# table enables it by default only for benchmark-validated combinations: <=0.5% loss per
-# shape, >1% gain on at least one shape. A cell may carry a measured register split that
-# runs faster under CLC; None keeps the default split; missing entries leave CLC off by
-# default. Timing candidates: see benchmarks/clc_bench.py --summary.
+# (clc_late_claim). The benefit depends on dtype or MXFP8 path, head dimension, and
+# architecture, so this table enables it by default only for benchmark-validated combinations:
+# <=0.5% loss per shape, >1% gain on at least one shape. A cell may carry a measured register
+# split that runs faster under CLC; None keeps the default split; missing entries leave CLC off
+# by default. Timing candidates: see benchmarks/clc_bench.py --summary.
 # hd256 runs one Q tile per 2CTA cluster, and its CLC launch takes tiles in grid order, head by
 # head (only 1CTA reuses the L2-swizzled LPT order), so with few (batch, launched head) slices
 # the longest tiles of the last heads start late. hd256 cells therefore need at least
 # _HD256_CLC_MIN_HEAD_SLICES slices: on B200, CLC measured 1.006-1.148x on all 24 shapes with 32
 # or more, and 0.83-1.04x (20 of 28 shapes slower) below.
-# (dtype path, head_dim_padded) -> {arch family: register override}.
+# (tuning path, head_dim_padded) -> {arch family: register override}; see tuning_path.
 _CAUSAL_CLC_DEFAULT = {
     ("bf16", 64): {"sm_100": None},
     ("bf16", 96): {"sm_100": None, "sm_103": None, "sm_107": None},
@@ -850,6 +1277,24 @@ _CAUSAL_CLC_DEFAULT = {
     ("fp16", 256): {"sm_100": None},
     ("fp8", 64): {"sm_100": None, "sm_103": None, "sm_107": None},
     ("fp8", 128): {"sm_100": None, "sm_103": None, "sm_107": None},
+    ("mxfp8_qk", 64): {"sm_100": None},
+    ("mxfp8_qk", 128): {"sm_100": None, "sm_103": None, "sm_107": None},
+    # Native PV's default splits spill once persistent; these cells name their own.
+    ("mxfp8_pv", 64): {
+        "sm_100": None,
+        "sm_103": Sm100Registers(softmax=184, correction=64, other=80),
+    },
+    ("mxfp8_pv", 128): {
+        "sm_100": Sm100Registers(softmax=168, correction=88, other=88),
+        "sm_103": Sm100Registers(softmax=168, correction=88, other=88),
+        "sm_107": None,
+    },
+    ("mxfp8_pv_fp32", 64): {"sm_100": None, "sm_103": None, "sm_107": None},
+    ("mxfp8_pv_fp32", 128): {
+        "sm_100": Sm100Registers(softmax=184, correction=64, other=80),
+        "sm_103": Sm100Registers(softmax=184, correction=64, other=80),
+        "sm_107": None,
+    },
 }
 _HD256_CLC_MIN_HEAD_SLICES = 32
 
@@ -883,11 +1328,8 @@ def causal_clc_policy(
         or inputs.has_mask_mod
     ):
         return False, None
-    minor = inputs.device_arch % 10
-    family = "sm_107" if minor >= 7 else "sm_103" if minor >= 3 else "sm_100"
-    dtype = inputs.dtype
-    dtype_path = "fp8" if "float8" in dtype else "fp16" if dtype == "torch.float16" else "bf16"
-    row = _CAUSAL_CLC_DEFAULT.get((dtype_path, inputs.head_dim_padded), {})
+    family = sm100_arch_family(inputs.device_arch)
+    row = _CAUSAL_CLC_DEFAULT.get((tuning_path(inputs), inputs.head_dim_padded), {})
     return family in row, row.get(family)
 
 
@@ -943,6 +1385,8 @@ def select_lpt_global(
         )
         and not inputs.local
         and not inputs.is_varlen
+        # Measured on dense causal only.
+        and not inputs.use_block_sparsity
         and num_tiles <= _GLOBAL_LPT_MAX_TILES_PER_SM * inputs.num_sms
     )
 
@@ -951,11 +1395,18 @@ def select_lpt_global(
 # Host model of FlashAttentionForwardSm100's SharedStorage: barriers and row statistics, then
 # 1024-byte aligned sO, sQ, and the sK/sV buffer (K and V alias one buffer per stage).
 SM100_SMEM_BYTES = 227 * 1024
+# sm_107 has more shared memory per CTA (CuTeDSL's sm_107 capacity).
+SM107_SMEM_BYTES = 327 * 1024
 # kv_stage selection budget for Q/O plus KV stages; the rest holds barriers and sScale.
 _SM100_KV_STAGE_BUDGET_BYTES = 224 * 1024
 # Small head dims would otherwise pick up to 52 stages and overflow the barrier region.
 SM100_MAX_KV_STAGE = 32
 _SM100_SMEM_ALIGN_BYTES = 1024
+
+
+def sm100_smem_capacity(device_arch: int) -> int:
+    """Per-CTA shared memory the SM100-family forward may use: more on sm_107."""
+    return SM107_SMEM_BYTES if sm100_arch_family(device_arch) == "sm_107" else SM100_SMEM_BYTES
 
 
 def sm100_uneven_kv_smem(
@@ -986,6 +1437,10 @@ def sm100_fwd_buffer_bytes(
 ) -> tuple[int, int, int, int]:
     """Per-CTA (sQ, sO, K stage, V stage) bytes of the SM100 forward kernel."""
     element_bytes = 1 if "float8" in inputs.dtype else 2
+    # QK MXFP8 keeps V in BF16. Causal native PV sizes every V slot for BF16 V, which the
+    # diagonal blocks use.
+    bf16_v = inputs.mxfp8_path == "qk" or (sm100_native_pv(inputs) and inputs.causal)
+    v_element_bytes = 2 if bf16_v else element_bytes
     is_split_kv = num_splits > 1
     # SplitKV stores fp32 partials; FP8 inputs produce bf16 output.
     o_bytes = 4 if is_split_kv else 2
@@ -997,8 +1452,60 @@ def sm100_fwd_buffer_bytes(
     # 2CTA splits each K/V tile across the cluster.
     cta_group_size = 2 if use_2cta_instrs else 1
     k = tile_n * inputs.head_dim_padded * element_bytes // cta_group_size
-    v = tile_n * inputs.head_dim_v_padded * element_bytes // cta_group_size
+    v = tile_n * inputs.head_dim_v_padded * v_element_bytes // cta_group_size
     return q, o, k, v
+
+
+def sm100_native_pv(inputs: FwdHeuristicInputs) -> bool:
+    """MXFP8 with e4m3 V: PV is a block-scaled MMA on P in TMEM."""
+    return inputs.mxfp8_path == "pv"
+
+
+def sm100_num_softmax_stats(
+    *, native_pv: bool, has_lse: bool, fp32_normalizer: bool, dedicated_sf: bool
+) -> int:
+    """Float32 sScale statistics per row: row max, row sum, and native PV's FP32 sum for LSE.
+
+    "fp32" (fp32_normalizer) normalizes O by that FP32 sum, so it shares the row-sum slot,
+    except with dedicated scale columns (sm_107), which keep it separate to avoid
+    correction-warp spills.
+    """
+    separate_lse_sum = native_pv and has_lse and (not fp32_normalizer or dedicated_sf)
+    return 3 if separate_lse_sum else 2
+
+
+# "rounded_p" native PV's all-ones B tiles for the P @ ones row-sum MMAs: N=16 x K=128 elements
+# (pv_ones_n x tile_n), E4M3 and, for causal diagonal blocks on sm_107, BF16. Each ones SMEM
+# field is 1024-byte aligned.
+SM100_PV_ONES_TILE_ELEMS = 16 * 128
+SM100_PV_ONES_ALIGN_BYTES = 1024
+
+
+def sm100_fwd_scale_bytes(inputs: FwdHeuristicInputs, *, q_stage: int) -> tuple[int, int, int]:
+    """Per-CTA (sSFQ, sSFK per K/V stage, sSFP) bytes of the MXFP8 forward's UE8M0 block scales.
+
+    tcgen05.cp copies whole 128-row x 4-scale chunks, one per 128 channels of head_dim
+    (padding hd64 to a full chunk). Native PV adds one constant chunk for P's scales (V's
+    scales share the K scale ring). Other forwards have no scale buffers.
+    """
+    if inputs.mxfp8_path is None:
+        return 0, 0, 0
+    chunk_bytes = 128 * 4 * ceil_div(inputs.head_dim, 128)
+    return q_stage * chunk_bytes, chunk_bytes, 512 if sm100_native_pv(inputs) else 0
+
+
+def sm100_pv_ones_bytes(inputs: FwdHeuristicInputs, *, q_stage: int) -> tuple[int, ...]:
+    """Bytes of each all-ones SMEM field of "rounded_p" native PV, in declaration order.
+
+    sm_107 (pv_ones_acc_sum): the E4M3 tile, then the BF16 one, empty without causal.
+    sm_100/sm_103: the E4M3 tile with two Q stages (pv_ones_step_sum), otherwise none.
+    """
+    if not sm100_native_pv(inputs) or inputs.pv_normalizer is PvNormalizer.FP32:
+        return ()
+    tile = SM100_PV_ONES_TILE_ELEMS
+    if sm100_arch_family(inputs.device_arch) == "sm_107":
+        return tile, 2 * tile if inputs.causal else 0
+    return (tile,) if q_stage == 2 else ()
 
 
 def select_sm100_smem_layout(
@@ -1036,8 +1543,14 @@ def select_sm100_smem_layout(
         num_splits=num_splits,
         use_2cta_instrs=use_2cta_instrs,
     )
-    q_o = max(q, o) if overlap_sO_sQ else q + o
-    kv_stage = min((_SM100_KV_STAGE_BUDGET_BYTES - q_o) // max(k, v), SM100_MAX_KV_STAGE)
+    # MXFP8 Q scales count with sQ, and each K/V stage holds its scales. The budget charges each
+    # all-ones field a full alignment pad.
+    sfq, sfkv, sfp = sm100_fwd_scale_bytes(inputs, q_stage=q_stage)
+    ones = sum(b + SM100_PV_ONES_ALIGN_BYTES for b in sm100_pv_ones_bytes(inputs, q_stage=q_stage))
+    q_o = (max(q + sfq, o) if overlap_sO_sQ else q + sfq + o) + sfp + ones
+    budget_kib = sm107_pv_tuning(inputs).smem_budget_kib
+    budget = _SM100_KV_STAGE_BUDGET_BYTES if budget_kib is None else budget_kib * 1024
+    kv_stage = min((budget - q_o) // (max(k, v) + sfkv), SM100_MAX_KV_STAGE)
     # 1CTA hd192/128 fits a third stage with the uneven [K, V, K] layout.
     if sm100_uneven_kv_smem(head_dim_padded, head_dim_v_padded, kv_stage + 1, use_2cta_instrs):
         kv_stage = 3
@@ -1051,6 +1564,11 @@ def sm100_fwd_smem_bytes(config: FwdConfig, inputs: FwdHeuristicInputs) -> int:
     dynamic_persistent = config.use_clc_scheduler or inputs.has_varlen_q_semaphore
     # Int64 mbarriers: load Q and KV, four S/P/O pipelines, O epilogue, load epilogue,
     # S0/S1 sequence, TMEM dealloc.
+    # MXFP8 with two Q stages: QK_i's scales alias the other stage's S in TMEM, guarded by
+    # four more mbarriers. sm_107 native PV gives the scales dedicated TMEM columns instead.
+    native_pv = sm100_native_pv(inputs)
+    dedicated_sf = native_pv and sm100_arch_family(inputs.device_arch) == "sm_107"
+    sf_overlap = inputs.mxfp8_path is not None and q_stage == 2 and not dedicated_sf
     num_mbarriers = (
         2 * q_stage
         + 2 * kv_stage
@@ -1058,10 +1576,17 @@ def sm100_fwd_smem_bytes(config: FwdConfig, inputs: FwdHeuristicInputs) -> int:
         + 2 * q_stage
         + (2 if config.overlap_sO_sQ else 0)
         + 2 * 2
+        + (4 if sf_overlap else 0)
         + 1
     )
     header = 8 * num_mbarriers + 4  # Int32 TMEM holding buffer
-    header += 4 * s_p_o_stage * config.tile_m * 2  # Float32 sScale: row max and row sum
+    num_stats = sm100_num_softmax_stats(
+        native_pv=native_pv,
+        has_lse=inputs.has_lse,
+        fp32_normalizer=inputs.pv_normalizer is PvNormalizer.FP32,
+        dedicated_sf=dedicated_sf,
+    )
+    header += 4 * s_p_o_stage * config.tile_m * num_stats
     if dynamic_persistent:  # one scheduler stage: full/empty mbarriers and a 4 x Int32 response
         header = round_up(header, 8) + 2 * 8 + 4 * 4
     q, o, k, v = sm100_fwd_buffer_bytes(
@@ -1084,6 +1609,14 @@ def sm100_fwd_smem_bytes(config: FwdConfig, inputs: FwdHeuristicInputs) -> int:
     total = round_up(header, align)
     for buffer in (o, q, kv_bytes):
         total = round_up(total + buffer, align)
+    # MXFP8 scale buffers follow sK, 128-byte aligned, then the all-ones fields, each aligned
+    # in declaration order.
+    sfq, sfkv, sfp = sm100_fwd_scale_bytes(inputs, q_stage=q_stage)
+    if sfq:
+        total = round_up(round_up(total + sfq, 128) + kv_stage * sfkv, 128) + sfp
+        for ones in sm100_pv_ones_bytes(inputs, q_stage=q_stage):
+            total = round_up(total, SM100_PV_ONES_ALIGN_BYTES) + ones
+        total = round_up(total, align)
     return total
 
 
@@ -1202,6 +1735,7 @@ class SwapABPolicy:
             and not (inputs.has_max_seqlen_q_hint and inputs.max_seqlen_q == 1),
             "single query token per sequence": is_dense_q and inputs.total_q != inputs.batch_size,
             "dtype": inputs.dtype not in ("torch.float16", "torch.bfloat16"),
+            "MXFP8 block scales": inputs.mxfp8_path is not None,
             "head dimensions": not self.supports_head_dims(inputs.head_dim, inputs.head_dim_v),
             "GQA ratio": inputs.qhead_per_kvhead > self.max_qhead_per_kvhead,
             f"page size must be a multiple of {self.page_multiple}": (
@@ -1252,6 +1786,21 @@ class SwapABPolicy:
         """Whether SwapAB prepares per-sequence split counts and launches split-major."""
         return num_splits > 1 and self.per_sequence_splits(inputs)
 
+    def short_window_left(self, inputs: FwdHeuristicInputs) -> int | None:
+        """Return the left window bound if it spans at most ``split_min_blocks`` KV blocks.
+
+        The bound must hold even when the first visible key is not block-aligned.
+        Return None for unbounded or longer windows.
+        """
+        left = inputs.window_size_left
+        if (
+            inputs.local
+            and left is not None
+            and 0 <= left <= (self.split_min_blocks - 1) * self.tile_n
+        ):
+            return left
+        return None
+
     def select_num_splits(self, inputs: FwdHeuristicInputs) -> int:
         """Automatic split count; with per-sequence splits, the cap of the per-sequence counts."""
         seqlen_k = self.seqlen_k_capacity(inputs)
@@ -1259,11 +1808,19 @@ class SwapABPolicy:
         # An empty batch has no tiles to split, as in num_splits_heuristic.
         if bh == 0:
             return 1
+
+        max_splits = _cap_splits_for_partial_mem(self.max_splits, inputs)
         if self.per_sequence_splits(inputs):
             grid_splits = ceil_div(self.grid_ctas_per_sm * inputs.num_sms, bh)
-            return max(1, min(self.max_splits, ceil_div(seqlen_k, self.tile_n), grid_splits))
+            left = self.short_window_left(inputs)
+            if left is not None:
+                unsplit_ctas = min(inputs.total_q, inputs.batch_size) * inputs.num_heads_kv
+                if unsplit_ctas >= self.static_target_ctas(inputs):
+                    return 1
+                grid_splits = min(grid_splits, ceil_div(left + self.tile_n, self.tile_n))
+            return max(1, min(max_splits, ceil_div(seqlen_k, self.tile_n), grid_splits))
         pow2_splits = 1 << (max(1, self.static_target_ctas(inputs) // bh).bit_length() - 1)
-        return min(pow2_splits, self.max_splits, max(1, seqlen_k // self.min_tokens_per_split))
+        return min(pow2_splits, max_splits, max(1, seqlen_k // self.min_tokens_per_split))
 
     def split_policy(self, head_dim: int) -> dict:
         """Split-rule options of prepare_scheduler.num_splits_for_sequence for SwapAB decode.
@@ -1300,11 +1857,54 @@ class SwapABPolicy:
             ex2_emu_start_frg=0,
             overlap_sO_sQ=False,
             kv_stage=0,
+            sm_stats_cross_stage=False,
             use_swapab=True,
         )
 
 
 SWAPAB = SwapABPolicy()
+
+
+def routes_dynamic_varlen(config: FwdConfig, inputs: FwdHeuristicInputs) -> bool:
+    """Whether a padded SM100 varlen call should run DynamicPersistentVarlenScheduler.
+
+    The single-tile varlen grid launches a partial M tile per request slot, empty or not
+    (CUDA-graph slots with no tokens). When the slots could outnumber the real M tiles, the
+    dynamic scheduler's SM-count grid visits only real tiles. ``config`` is the selection without
+    the route; decode (one M tile per request, as determined by max_seqlen_q), SplitKV, and
+    SwapAB keep it. Without a caller-provided host bound, the interface uses total_q for
+    max_seqlen_q, so padded decode calls may still route. A selected CLC
+    scheduler (the GB300 packed-varlen rules in select_tuned_sm100_overrides) yields: on padded
+    calls both claim, the route measured 1.04-1.43x faster. Explicit configs bypass selection.
+    """
+    m_tile = config.q_stage * config.tile_m
+    rows_per_token = inputs.qhead_per_kvhead if config.pack_gqa else 1
+    if not (
+        inputs.device_capacity in (10, 11)
+        and inputs.has_cu_seqlens_q
+        and not inputs.has_caller_scheduler_metadata
+        and not inputs.has_tile_count_semaphore
+        and not inputs.disable_scheduler_metadata
+        and not inputs.has_mask_mod
+        and not inputs.use_block_sparsity
+        and not config.use_swapab
+        and config.num_splits == 1
+        and inputs.max_seqlen_q * rows_per_token > m_tile
+        and inputs.batch_size * m_tile > inputs.total_q * rows_per_token
+    ):
+        return False
+    from flash_attn.cute.tile_scheduler import DynamicPersistentVarlenScheduler as Sched
+
+    max_tiles = Sched.max_claimable_tiles(
+        inputs.total_q,
+        inputs.batch_size,
+        m_tile,
+        inputs.num_heads,
+        inputs.num_heads_kv,
+        config.pack_gqa,
+        1,
+    )
+    return max_tiles < Sched.MAX_TILES
 
 
 def needs_split_metadata(config: FwdConfig, inputs: FwdHeuristicInputs) -> bool:
@@ -1313,6 +1913,8 @@ def needs_split_metadata(config: FwdConfig, inputs: FwdHeuristicInputs) -> bool:
     num_splits is then the counts' upper bound. Caller-built metadata needs no preparation.
     MLA (qv) does not use this contract.
     """
+    if inputs.device_capacity in (10, 11) and inputs.is_hdim512:
+        return False
     if config.use_swapab:
         return SWAPAB.needs_split_metadata(inputs, config.num_splits)
     return (
@@ -1368,7 +1970,8 @@ def select_tuned_sm100_overrides(
             nonpersistent = (
                 dense_noncausal and head_dim == 64 and packs_all_q_heads and num_n_blocks >= 32
             )
-            # CLC wins on balanced MHA or packed high-head varlen and dense causal short-K.
+            # CLC wins on balanced MHA or packed high-head varlen and dense causal short-K. On padded
+            # varlen calls (more request slots than M tiles) routes_dynamic_varlen overrides it.
             packed_varlen = (
                 inputs.has_cu_seqlens_q
                 and inputs.has_cu_seqlens_k
@@ -1413,6 +2016,127 @@ def select_tuned_sm100_overrides(
 @lru_cache(maxsize=1024)
 def select_fwd_config(inputs: FwdHeuristicInputs) -> FwdConfig:
     """Select one fully resolved config from host-visible metadata."""
+    config = _select_fwd_config(inputs)
+    if not inputs.is_hdim512 and routes_dynamic_varlen(
+        config, inputs._replace(pack_gqa=config.pack_gqa)
+    ):
+        # Re-select as the dynamic scheduler will run: one split, 1CTA (hd256 then prefers
+        # PackGQA unless the caller fixed it).
+        routed = _select_fwd_config(
+            inputs._replace(has_tile_count_semaphore=True, requested_num_splits=1)
+        )
+        # Numerics: the route changes scheduling only; exp2 emulation is kept from the unrouted
+        # choice.
+        config = replace(
+            routed,
+            use_dynamic_varlen=True,
+            ex2_emu_freq=config.ex2_emu_freq,
+            ex2_emu_start_frg=config.ex2_emu_start_frg,
+        )
+        validate_fwd_config(config, inputs)
+    return config
+
+
+def _sm120_hd512_config(tile_m: int, tile_n: int, num_splits: int, pack_gqa: bool) -> FwdConfig:
+    return FwdConfig(
+        device_capacity=12,
+        tile_m=tile_m,
+        tile_n=tile_n,
+        mma_pv_is_rs=False,
+        intra_wg_overlap=False,
+        q_stage=1,
+        pack_gqa=pack_gqa,
+        use_clc_scheduler=False,
+        is_static_persistent=False,
+        use_tma_o=False,
+        use_s_ping_pong=False,
+        num_splits=num_splits,
+        use_2cta_instrs=False,
+        registers=None,
+        ex2_emu_freq=0,
+        ex2_emu_start_frg=0,
+        overlap_sO_sQ=False,
+        kv_stage=0,
+        sm_stats_cross_stage=False,
+    )
+
+
+def _select_fwd_config(inputs: FwdHeuristicInputs) -> FwdConfig:
+    _validate_max_splitkv_partial_bytes(inputs.max_splitkv_partial_bytes)
+    if inputs.device_capacity == 12 and inputs.head_dim == 512 and inputs.head_dim_v == 512:
+        h = inputs.qhead_per_kvhead
+        can_pack_16 = h > 1 and 16 % h == 0
+        can_pack_64 = h > 1 and 64 % h == 0
+        prefer_64_pack_decode = (not can_pack_16) and can_pack_64  # h in {32, 64}
+        est_seqlen_q = (
+            ceil_div(inputs.total_q, inputs.batch_size)
+            if not inputs.has_max_seqlen_q_hint and inputs.batch_size > 0
+            else inputs.max_seqlen_q
+        )
+        wants_split = inputs.requested_num_splits is not None and inputs.requested_num_splits > 1
+        if prefer_64_pack_decode:
+            # Up to 16 query tokens, the limit these ratios had on the 16-row kernel.
+            is_decode = est_seqlen_q <= 16
+        else:
+            packed_q_16 = est_seqlen_q * (h if can_pack_16 else 1)
+            is_decode = est_seqlen_q == 1 or packed_q_16 <= 16
+
+        if inputs.requested_tile_m == 16:
+            tile_m, tile_n = 16, 32
+            pack_gqa = can_pack_16 if inputs.pack_gqa is None else inputs.pack_gqa
+            use_decode_splits = True
+        elif inputs.requested_tile_m == 64:
+            tile_m, tile_n = 64, 32
+            pack_gqa = (
+                (prefer_64_pack_decode and (is_decode or wants_split))
+                if inputs.pack_gqa is None
+                else inputs.pack_gqa
+            )
+            use_decode_splits = is_decode or wants_split
+        elif prefer_64_pack_decode and (is_decode or wants_split) and inputs.pack_gqa is not False:
+            # 32/64 Q-heads per KV-head don't fit tile_m=16; pack them in the 64-row kernel
+            # with split-KV instead of running unpacked decode (2-9x faster).
+            tile_m, tile_n = 64, 32
+            pack_gqa = True
+            use_decode_splits = True
+        elif is_decode or wants_split:
+            tile_m, tile_n = 16, 32
+            pack_gqa = can_pack_16 if inputs.pack_gqa is None else inputs.pack_gqa
+            use_decode_splits = True
+        else:
+            tile_m, tile_n = 64, 32
+            pack_gqa = False if inputs.pack_gqa is None else inputs.pack_gqa
+            use_decode_splits = False
+
+        if (inputs.requested_tile_m is not None and inputs.requested_tile_m != tile_m) or (
+            inputs.requested_tile_n is not None and inputs.requested_tile_n != tile_n
+        ):
+            raise ValueError(
+                f"SM120 hd512 requires tile_mn=({tile_m}, {tile_n}), "
+                f"got ({inputs.requested_tile_m}, {inputs.requested_tile_n})"
+            )
+        if pack_gqa and not (h > 1 and tile_m % h == 0):
+            raise ValueError(
+                f"SM120 hd512 pack_gqa=True requires 1 < qhead_per_kvhead dividing "
+                f"tile_m={tile_m}, got {h}"
+            )
+        packed_seqlen_q = est_seqlen_q * (h if pack_gqa else 1)
+        num_m_blocks = ceil_div(packed_seqlen_q, tile_m)
+        heads_per_m_block = 1 if pack_gqa else h
+        total_mblocks = inputs.batch_size * inputs.num_heads_kv * heads_per_m_block * num_m_blocks
+        num_n_blocks = ceil_div(loaded_seqlen_k(inputs, tile_m), tile_n)
+        if inputs.requested_num_splits is not None:
+            num_splits = max(1, inputs.requested_num_splits)
+        elif use_decode_splits:
+            max_splits = _cap_splits_for_partial_mem(32, inputs)
+            num_splits = _sm120_hd512_num_splits(
+                total_mblocks, inputs.num_sms, num_n_blocks, max_splits
+            )
+        else:
+            num_splits = 1
+        config = _sm120_hd512_config(tile_m, tile_n, num_splits, pack_gqa)
+        validate_fwd_config(config, inputs)
+        return config
     # A SwapAB request overrides only the measured-loss rule: vetoed or unsupported calls take
     # the standard kernel.
     if (
@@ -1426,8 +2150,77 @@ def select_fwd_config(inputs: FwdHeuristicInputs) -> FwdConfig:
             config = SWAPAB.config(inputs, num_splits)
             validate_fwd_config(config, inputs)
             return config
+    if inputs.device_capacity in (10, 11) and inputs.is_hdim512:
+        can_pack_64 = inputs.qhead_per_kvhead > 1 and 64 % inputs.qhead_per_kvhead == 0
+        can_pack_128 = inputs.qhead_per_kvhead > 1 and 128 % inputs.qhead_per_kvhead == 0
+        pack_gqa = (
+            can_pack_128 if inputs.pack_gqa is None else bool(inputs.pack_gqa and can_pack_128)
+        )
+        packed_seqlen_q = inputs.max_seqlen_q * (inputs.qhead_per_kvhead if pack_gqa else 1)
+        # Prefer 2CTA (tile_m=128, tile_n=128) for unsplit prefill (hits ~1700 TFLOP/s on GB300).
+        # Use 1CTA (tile_m=64, tile_n=64) for decode / SplitKV.
+        wants_split = inputs.requested_num_splits is not None and inputs.requested_num_splits > 1
+        use_2cta = (
+            not wants_split
+            and not inputs.disable_2cta
+            and packed_seqlen_q > 64
+            and (not pack_gqa or can_pack_128)
+        )
+        if use_2cta:
+            tile_m, tile_n, num_splits = 128, 128, 1
+        else:
+            pack_gqa = (
+                can_pack_64 if inputs.pack_gqa is None else bool(inputs.pack_gqa and can_pack_64)
+            )
+            packed_seqlen_q = inputs.max_seqlen_q * (inputs.qhead_per_kvhead if pack_gqa else 1)
+            tile_m, tile_n = 64, 64
+            num_m_blocks = ceil_div(packed_seqlen_q, tile_m)
+            heads_per_m_block = 1 if pack_gqa else inputs.qhead_per_kvhead
+            total_mblocks = (
+                inputs.batch_size * inputs.num_heads_kv * heads_per_m_block * num_m_blocks
+            )
+            seqlen_k_loaded = loaded_seqlen_k(inputs, tile_m)
+            num_n_blocks = ceil_div(seqlen_k_loaded, tile_n)
+            if inputs.requested_num_splits is not None:
+                num_splits = max(1, inputs.requested_num_splits)
+            else:
+                max_splits = _cap_splits_for_partial_mem(32, inputs)
+                num_splits = _hd512_num_splits_heuristic(
+                    total_mblocks, inputs.num_sms, num_n_blocks, max_splits
+                )
+        if (inputs.requested_tile_m is not None and inputs.requested_tile_m != tile_m) or (
+            inputs.requested_tile_n is not None and inputs.requested_tile_n != tile_n
+        ):
+            raise ValueError(
+                f"SM100 hd512 {'2CTA' if use_2cta else '1CTA'} requires tile_mn=({tile_m}, {tile_n}), "
+                f"got ({inputs.requested_tile_m}, {inputs.requested_tile_n})"
+            )
+        config = FwdConfig(
+            device_capacity=inputs.device_capacity,
+            tile_m=tile_m,
+            tile_n=tile_n,
+            mma_pv_is_rs=False,
+            intra_wg_overlap=False,
+            q_stage=1,
+            pack_gqa=pack_gqa,
+            use_clc_scheduler=True if use_2cta else not inputs.has_cu_seqlens_q,
+            is_static_persistent=False,
+            use_tma_o=False,
+            use_s_ping_pong=False,
+            num_splits=num_splits,
+            use_2cta_instrs=use_2cta,
+            registers=None,
+            ex2_emu_freq=0,
+            ex2_emu_start_frg=0,
+            overlap_sO_sQ=False,
+            kv_stage=0,
+            sm_stats_cross_stage=False,
+        )
+        validate_fwd_config(config, inputs)
+        return config
     pack_gqa = default_pack_gqa(inputs) if inputs.pack_gqa is None else inputs.pack_gqa
-    if inputs.sparse_mask_per_head:
+    # MXFP8 scale chunks are token-major, so GQA uses separate Q heads.
+    if inputs.sparse_mask_per_head or inputs.mxfp8_path is not None:
         pack_gqa = False
     inputs = inputs._replace(pack_gqa=pack_gqa)
     device_capacity = inputs.device_capacity
@@ -1452,11 +2245,12 @@ def select_fwd_config(inputs: FwdHeuristicInputs) -> FwdConfig:
     num_n_blocks = ceil_div(seqlen_k_loaded, tile_n)
     if inputs.requested_num_splits is not None:
         num_splits = max(1, inputs.requested_num_splits)
-    elif device_capacity not in (9, 10, 11):
-        # Only SM90/SM100/SM110 implement SplitKV.
+    elif device_capacity not in (9, 10, 11) or inputs.mxfp8_path is not None:
+        # Only SM90/SM100/SM110 implement SplitKV, and MXFP8 forward is unsplit.
         num_splits = 1
     else:
-        num_splits = num_splits_heuristic(total_mblocks, inputs.num_sms, num_n_blocks, 128)
+        max_splits = _cap_splits_for_partial_mem(128, inputs)
+        num_splits = num_splits_heuristic(total_mblocks, inputs.num_sms, num_n_blocks, max_splits)
 
     # Diff-head SplitKV needs extra SMEM for fp32 partial O: use tile_n=64 for long KV,
     # no split for short KV or DV512. A requested split count may change here.
@@ -1464,7 +2258,10 @@ def select_fwd_config(inputs: FwdHeuristicInputs) -> FwdConfig:
         if num_n_blocks >= 64 and inputs.head_dim_v != 512:
             tile_n = 64
             num_n_blocks = ceil_div(seqlen_k_loaded, tile_n)
-            num_splits = num_splits_heuristic(total_mblocks, inputs.num_sms, num_n_blocks, 128)
+            max_splits = _cap_splits_for_partial_mem(128, inputs)
+            num_splits = num_splits_heuristic(
+                total_mblocks, inputs.num_sms, num_n_blocks, max_splits
+            )
         else:
             num_splits = 1
     # SM90 native FP8 auto splits: static splits own whole N tiles, so splits beyond the tile
@@ -1475,7 +2272,10 @@ def select_fwd_config(inputs: FwdHeuristicInputs) -> FwdConfig:
         if num_splits > 1:
             num_splits = min(num_splits, max(1, num_n_blocks), max(1, inputs.num_sms // mblocks))
         if fits_two_ctas_sm90_native_fp8(tile_m, tile_n, inputs.head_dim, inputs.head_dim_v):
-            num_splits = max(num_splits, min(2 * inputs.num_sms // mblocks, num_n_blocks // 4, 128))
+            max_splits = _cap_splits_for_partial_mem(128, inputs)
+            num_splits = max(
+                num_splits, min(2 * inputs.num_sms // mblocks, num_n_blocks // 4, max_splits)
+            )
     if inputs.requested_num_splits is None and num_splits > 1:
         num_splits = max(num_splits, fixed_seqlen_k_num_splits(inputs))
 
@@ -1492,10 +2292,12 @@ def select_fwd_config(inputs: FwdHeuristicInputs) -> FwdConfig:
         num_n_blocks=num_n_blocks,
         is_split_kv=is_split_kv,
     )
-    # CLC runs by default only on measured cells; explicit configs may choose it elsewhere.
+    # CLC runs by default only on measured dense causal cells and on block-sparse calls;
+    # explicit configs may choose it elsewhere.
     default_clc, _ = causal_clc_policy(
         inputs, num_splits=num_splits, q_stage=q_stage, use_2cta_instrs=use_2cta_instrs
     )
+    default_clc = default_clc or prefers_block_sparse_clc(inputs, num_splits=num_splits)
     use_clc_scheduler = (
         is_sm100_family
         and (tuned.clc or default_clc)
@@ -1579,6 +2381,8 @@ def select_fwd_config(inputs: FwdHeuristicInputs) -> FwdConfig:
         overlap_sO_sQ=overlap_sO_sQ,
         kv_stage=kv_stage,
         lpt_global=lpt_global,
+        sm_stats_cross_stage=select_sm_stats_cross_stage(inputs, use_s_ping_pong=use_s_ping_pong),
+        **select_sm107_pv_schedule(inputs),
     )
     validate_fwd_config(config, inputs)
     return config
@@ -1587,17 +2391,30 @@ def select_fwd_config(inputs: FwdHeuristicInputs) -> FwdConfig:
 def derive_fwd_config(base: FwdConfig, inputs: FwdHeuristicInputs, **changes) -> FwdConfig:
     """Apply changes to base and re-derive the fields the selector computes from them.
 
-    registers, the exp2 emulation, the SM100 SMEM layout (overlap_sO_sQ, kv_stage), and
-    lpt_global are recomputed for the changed tile, stage, split, 2CTA, PackGQA, and
-    scheduler choices unless changes sets them. The result is validated.
+    registers, the exp2 emulation, the SM100 SMEM layout (overlap_sO_sQ, kv_stage), the softmax
+    stats release order, lpt_global, and the sm_107 native PV schedule are recomputed for the
+    changed tile, stage, split, 2CTA, S ping-pong, PackGQA, and scheduler choices unless changes
+    sets them. The result is validated.
     """
     config = replace(base, **changes)
-    resolved = inputs._replace(pack_gqa=config.pack_gqa)
+    # use_dynamic_varlen runs with the tile semaphore the interface allocates.
+    resolved = inputs._replace(
+        pack_gqa=config.pack_gqa,
+        has_tile_count_semaphore=inputs.has_tile_count_semaphore or config.use_dynamic_varlen,
+    )
     if config.use_swapab:
         # registers=None: the SwapAB kernel owns its fixed per-role budgets (64/120/208 at
         # tile_hq=32) and its SMEM stages; it keeps hardware exp2.
         derived = dict(
-            registers=None, ex2_emu_freq=0, ex2_emu_start_frg=0, overlap_sO_sQ=False, kv_stage=0
+            registers=None,
+            ex2_emu_freq=0,
+            ex2_emu_start_frg=0,
+            overlap_sO_sQ=False,
+            kv_stage=0,
+            sm_stats_cross_stage=False,
+            split_p_k64=False,
+            sm_stats_mbarrier=False,
+            sm_stats_early=False,
         )
     else:
         ex2_emu_freq, ex2_emu_start_frg = select_ex2_emu(
@@ -1623,6 +2440,9 @@ def derive_fwd_config(base: FwdConfig, inputs: FwdHeuristicInputs, **changes) ->
             ex2_emu_start_frg=ex2_emu_start_frg,
             overlap_sO_sQ=overlap_sO_sQ,
             kv_stage=kv_stage,
+            sm_stats_cross_stage=select_sm_stats_cross_stage(
+                resolved, use_s_ping_pong=config.use_s_ping_pong
+            ),
             lpt_global=select_lpt_global(
                 resolved,
                 tile_m=config.tile_m,
@@ -1631,6 +2451,7 @@ def derive_fwd_config(base: FwdConfig, inputs: FwdHeuristicInputs, **changes) ->
                 use_2cta_instrs=config.use_2cta_instrs,
                 num_splits=config.num_splits,
             ),
+            **select_sm107_pv_schedule(resolved),
         )
     # The register tables cover only supported tiles and stages; validation rejects the rest.
     if "registers" not in changes and not config.use_swapab:
@@ -1651,7 +2472,8 @@ def derive_fwd_config(base: FwdConfig, inputs: FwdHeuristicInputs, **changes) ->
 def with_clc_scheduler(config: FwdConfig, inputs: FwdHeuristicInputs, enable: bool) -> FwdConfig:
     """config with the CLC scheduler on or off, for tests and benchmarks that compare schedulers.
 
-    Turning CLC off restores the static persistence selection would choose without it.
+    Turning CLC off restores the static persistence selection would choose without it; turning
+    it on replaces the dynamic varlen route, which validation rejects alongside CLC.
     derive_fwd_config re-derives the dependent fields, such as registers, and validates, so a
     layout CLC cannot run raises ValueError.
     """
@@ -1666,7 +2488,11 @@ def with_clc_scheduler(config: FwdConfig, inputs: FwdHeuristicInputs, enable: bo
         use_clc_scheduler=False,
     )
     return derive_fwd_config(
-        config, inputs, use_clc_scheduler=enable, is_static_persistent=is_static_persistent
+        config,
+        inputs,
+        use_clc_scheduler=enable,
+        is_static_persistent=is_static_persistent,
+        use_dynamic_varlen=False,
     )
 
 
@@ -1687,6 +2513,10 @@ _FWD_SM100_ONLY_NEUTRAL_FIELDS = dict(
     overlap_sO_sQ=False,
     kv_stage=0,
     lpt_global=False,
+    sm_stats_cross_stage=False,
+    split_p_k64=False,
+    sm_stats_mbarrier=False,
+    sm_stats_early=False,
 )
 
 
@@ -1706,6 +2536,57 @@ def validate_fwd_config(config: FwdConfig, inputs: FwdHeuristicInputs) -> None:
         raise ValueError(
             f"Config targets SM{config.device_capacity}, but the problem targets SM{inputs.device_capacity}"
         )
+    if inputs.pv_normalizer is PvNormalizer.FP32 and not sm100_native_pv(inputs):
+        raise ValueError("The FP32 PV normalizer requires native MXFP8 PV")
+    if inputs.device_capacity in (10, 11) and inputs.is_hdim512:
+        if config.use_2cta_instrs:
+            if config.tile_m != 128 or config.tile_n != 128 or config.num_splits != 1:
+                raise ValueError(
+                    f"SM100 hd512 2CTA requires tile=(128,128), num_splits=1, got {config}"
+                )
+        else:
+            if config.tile_m != 64 or config.tile_n != 64:
+                raise ValueError(
+                    f"SM100 hd512 1CTA requires tile_m=64, tile_n=64, got {(config.tile_m, config.tile_n)}"
+                )
+            if not 1 <= config.num_splits <= 256:
+                raise ValueError(f"num_splits must be in [1, 256], got {config.num_splits}")
+        if inputs.local or inputs.has_score_mod or inputs.use_block_sparsity:
+            raise ValueError(
+                "SM100 hd512 does not yet support local attention, softcap, "
+                "block sparsity, or score_mod"
+            )
+        if inputs.dtype not in ("torch.bfloat16", "torch.float16"):
+            raise ValueError(f"SM100 hd512 supports bf16/fp16, got {inputs.dtype}")
+        return
+    if inputs.device_capacity == 12 and inputs.head_dim == 512 and inputs.head_dim_v == 512:
+        if (config.tile_m, config.tile_n) not in ((64, 32), (16, 32)):
+            raise ValueError(
+                f"SM120 hd512 requires tile=(64, 32) or (16, 32), got {(config.tile_m, config.tile_n)}"
+            )
+        if not 1 <= config.num_splits <= 256:
+            raise ValueError(f"num_splits must be in [1, 256], got {config.num_splits}")
+        if config.pack_gqa and not (
+            inputs.qhead_per_kvhead > 1 and config.tile_m % inputs.qhead_per_kvhead == 0
+        ):
+            raise ValueError(
+                f"SM120 hd512 pack_gqa=True requires 1 < qhead_per_kvhead dividing "
+                f"tile_m={config.tile_m}, got {inputs.qhead_per_kvhead}"
+            )
+        expected = _sm120_hd512_config(
+            config.tile_m, config.tile_n, config.num_splits, config.pack_gqa
+        )
+        if config != expected:
+            raise ValueError(
+                f"SM120 hd512 does not support extra config overrides: expected {expected}, got {config}"
+            )
+        if inputs.local or inputs.has_score_mod or inputs.use_block_sparsity:
+            raise ValueError(
+                "SM120 hd512 does not yet support local attention, softcap, block sparsity, or score_mod"
+            )
+        if inputs.dtype not in ("torch.bfloat16", "torch.float16"):
+            raise ValueError(f"SM120 hd512 supports bf16/fp16, got {inputs.dtype}")
+        return
     if config.use_swapab:
         reason = SWAPAB.rejection(inputs)
         if reason is not None:
@@ -1719,6 +2600,27 @@ def validate_fwd_config(config: FwdConfig, inputs: FwdHeuristicInputs) -> None:
         if config != expected:
             raise ValueError(f"SwapAB tunes only num_splits: expected {expected}, got {config}")
         return
+    if config.use_dynamic_varlen:
+        if not (
+            inputs.device_capacity in (10, 11)
+            and inputs.has_cu_seqlens_q
+            and config.num_splits == 1
+            and not config.use_2cta_instrs
+            and not config.use_clc_scheduler
+            and not config.is_static_persistent
+        ):
+            raise ValueError(
+                "use_dynamic_varlen needs SM100 varlen Q with one split, 1CTA, and no CLC or "
+                "static persistence"
+            )
+        # The interface allocates the tile semaphore. Selection routes only calls without
+        # caller-built metadata, and an explicit config cannot take caller-built metadata.
+        if inputs.disable_scheduler_metadata or inputs.has_caller_scheduler_metadata:
+            raise ValueError(
+                "use_dynamic_varlen runs with the tile semaphore the interface allocates: it needs "
+                "scheduler metadata enabled and no caller-built scheduler_metadata"
+            )
+        inputs = inputs._replace(has_tile_count_semaphore=True)
     if config.tile_m <= 0 or config.tile_n <= 0:
         raise ValueError(f"Tile dimensions must be positive, got {(config.tile_m, config.tile_n)}")
     if config.tile_m % 16 != 0 or config.tile_n % 16 != 0:
@@ -1738,20 +2640,43 @@ def validate_fwd_config(config: FwdConfig, inputs: FwdHeuristicInputs) -> None:
         raise ValueError(f"seqlen_k_per_split must be divisible by tile_n={config.tile_n}")
 
     capacity = inputs.device_capacity
+    if inputs.mxfp8_path is not None and capacity != 10:
+        raise ValueError(f"MXFP8 forward requires SM10x, got SM{capacity}")
     if capacity != 9 and any(
         getattr(config, name) != value for name, value in _FWD_SM90_ONLY_NEUTRAL_FIELDS.items()
     ):
         raise ValueError(f"SM{capacity} forward does not expose SM90 MMA flags")
     if capacity not in (10, 11):
-        match capacity:
-            case 8 if inputs.page_size is not None:
-                raise ValueError("SM80 forward does not support paged KV")
-            case 9 if config.tile_m not in (64, 128, 192):
-                raise ValueError(f"SM90 tile_m must be 64, 128, or 192, got {config.tile_m}")
-            case 9 if inputs.is_sm90_native_fp8 and not config.mma_pv_is_rs:
-                raise ValueError("SM90 native FP8 requires mma_pv_is_rs=True")
-            case 12 if inputs.page_size is not None or inputs.use_block_sparsity:
-                raise ValueError("SM120 forward does not support paged KV or block sparsity")
+        if inputs.device_arch in _SM80_FWD_99KIB_ARCHS:
+            smem_bytes = sm80_fwd_smem_bytes(inputs, tile_m=config.tile_m, tile_n=config.tile_n)
+            if smem_bytes > _SM80_FWD_99KIB_SMEM_BYTES:
+                raise ValueError(
+                    f"SM{inputs.device_arch} forward needs {smem_bytes} bytes of shared memory; "
+                    f"SM{inputs.device_arch} provides {_SM80_FWD_99KIB_SMEM_BYTES}"
+                )
+        if capacity in (8, 12) and inputs.page_size is not None:
+            if inputs.head_dim % 8 or inputs.head_dim_v % 8:
+                raise ValueError("SM8x/SM12x paged KV requires head dimensions divisible by 8")
+        if capacity == 9 and config.tile_m not in (64, 128, 192):
+            raise ValueError(f"SM90 tile_m must be 64, 128, or 192, got {config.tile_m}")
+        if capacity == 9 and inputs.is_sm90_native_fp8 and not config.mma_pv_is_rs:
+            raise ValueError("SM90 native FP8 requires mma_pv_is_rs=True")
+        # Native FP8 uses SharedStorageQKVNativeFp8 (1-byte Q/K/V, V staged twice), not the
+        # 2-byte layout modeled by sm90_fwd_tile_smem_bytes.
+        if capacity == 9 and not inputs.is_sm90_native_fp8:
+            smem_bytes = sm90_fwd_tile_smem_bytes(
+                config.tile_m,
+                config.tile_n,
+                config.mma_pv_is_rs,
+                inputs.head_dim,
+                inputs.head_dim_v,
+            )
+            if smem_bytes > SM90_SMEM_BYTES:  # otherwise the launch fails (cudaErrorInvalidValue)
+                raise ValueError(
+                    f"SM90 forward tile {(config.tile_m, config.tile_n)} at head dims "
+                    f"{(inputs.head_dim, inputs.head_dim_v)} needs {smem_bytes} bytes of shared "
+                    f"memory; SM90 provides {SM90_SMEM_BYTES}"
+                )
         neutral = _FWD_SM100_ONLY_NEUTRAL_FIELDS
         if capacity == 9:
             # SM90 implements SplitKV with a fixed split count.
@@ -1782,6 +2707,18 @@ def validate_fwd_config(config: FwdConfig, inputs: FwdHeuristicInputs) -> None:
         raise ValueError(f"SM100 q_stage must be 1 or 2, got {config.q_stage}")
     if 2 * config.tile_n + config.q_stage * inputs.head_dim_v_padded > 512:
         raise ValueError("S and O accumulators exceed the 512 TMEM columns")
+
+    if inputs.mxfp8_path is not None and (
+        config.tile_n != 128 or config.num_splits != 1 or config.pack_gqa
+    ):
+        raise ValueError("MXFP8 forward requires 128 x 128 tiles, one split, and no PackGQA")
+    if (
+        sm100_native_pv(inputs)
+        and inputs.pv_normalizer is PvNormalizer.ROUNDED_P
+        and config.ex2_emu_freq != 0
+    ):
+        # See select_ex2_emu: the rounded-P normalizer needs the P that MUFU.EX2 produces.
+        raise ValueError('The "rounded_p" PV normalizer requires hardware exp2 (ex2_emu_freq=0)')
 
     if config.num_splits > 1:
         if inputs.head_dim_v_padded >= 192 and inputs.head_dim_v != 256:
@@ -1826,6 +2763,13 @@ def validate_fwd_config(config: FwdConfig, inputs: FwdHeuristicInputs) -> None:
         inputs, tile_m=config.tile_m, tile_n=config.tile_n, q_stage=config.q_stage
     ):
         raise ValueError("S ping-pong is not supported for this forward problem")
+    if config.use_s_ping_pong and config.sm_stats_cross_stage:
+        raise ValueError("S ping-pong keeps its own softmax stats release order")
+    sm107_pv = sm100_arch_family(inputs.device_arch) == "sm_107" and sm100_native_pv(inputs)
+    if (config.split_p_k64 or config.sm_stats_mbarrier or config.sm_stats_early) and not sm107_pv:
+        raise ValueError(
+            "split_p_k64, sm_stats_mbarrier, and sm_stats_early need sm_107 native MXFP8 PV"
+        )
     if config.use_2cta_instrs and not is_2cta_eligible(
         inputs,
         tile_m=config.tile_m,
@@ -1859,11 +2803,12 @@ def validate_sm100_smem_layout(config: FwdConfig, inputs: FwdHeuristicInputs) ->
             f"1CTA head-dim 192/128 with kv_stage=3 needs tile_n divisible by 32, got {config.tile_n}"
         )
     smem_bytes = sm100_fwd_smem_bytes(config, inputs)
-    if smem_bytes > SM100_SMEM_BYTES:
+    capacity = sm100_smem_capacity(inputs.device_arch)
+    if smem_bytes > capacity:
         raise ValueError(
             f"SM100 forward layout (tile_n={config.tile_n}, q_stage={config.q_stage}, "
             f"overlap_sO_sQ={config.overlap_sO_sQ}, kv_stage={config.kv_stage}) needs "
-            f"{smem_bytes} bytes of shared memory; SM100 provides {SM100_SMEM_BYTES}"
+            f"{smem_bytes} bytes of shared memory; SM{inputs.device_arch} provides {capacity}"
         )
 
 
@@ -1983,6 +2928,9 @@ def mla_1cta_route(inputs: MlaFwdHeuristicInputs, *, split_kv: bool) -> bool:
 
     Heuristic (measurements: AI/SPARSE_MLA_1CTA.md "Dispatch heuristic"):
       - fp8, descales or explicit split-KV (needs_1cta; 2CTA has none) -> 1CTA.
+      - Dense MQA that 2CTA pads to more than twice its heads (<= 32 heads -> 64 rows) -> 1CTA,
+        which packs any ratio (B200 causal prefill: padded 2CTA 3.1x slower at 12 heads, 9.2x
+        at 3; at 48 heads -> 64 rows it is 1.09x faster).
       - One-wave rule: 2CTA spends 2 CTAs on each token (sparse) or batch element (dense
         decode), ctas_2cta in all; 1CTA beats it only once that exceeds one wave of num_sms.
       - Sparse -> the one-wave rule.
@@ -1997,7 +2945,14 @@ def mla_1cta_route(inputs: MlaFwdHeuristicInputs, *, split_kv: bool) -> bool:
         return inputs.mla_1cta_override and supported
     if not supported:
         return False
-    if inputs.needs_1cta:
+    if inputs.needs_1cta or inputs.fwd.head_dim == 128:
+        return True
+    if (
+        not inputs.is_topk_gather
+        and inputs.fwd.pack_gqa is not False
+        and mla_2cta_pads_dense_qheads(inputs.nheads_per_kv, inputs.fwd.num_heads_kv)
+        and inputs.nheads_per_kv <= 32
+    ):
         return True
     past_one_wave = inputs.ctas_2cta > inputs.fwd.num_sms
     if inputs.is_topk_gather:
@@ -2020,8 +2975,14 @@ def can_use_mla_kb64(inputs: MlaFwdHeuristicInputs) -> bool:
     return (
         inputs.is_topk_gather
         or inputs.nheads_per_kv == 64
-        or (inputs.fwd.num_heads_kv == 1 and inputs.seqlen_q_hint == 1)
+        or inputs.seqlen_q_hint == 1
+        or inputs.fwd.head_dim == 128
     )
+
+
+def mla_2cta_pads_dense_qheads(nheads_per_kv: int, num_heads_kv: int) -> bool:
+    """Whether dense 2CTA MLA pads Q heads to a power of two >= 64: MQA, not a power of 2."""
+    return num_heads_kv == 1 and nheads_per_kv & (nheads_per_kv - 1) != 0
 
 
 def mla_tiles_sparse_heads(inputs: MlaFwdHeuristicInputs) -> bool:
@@ -2065,8 +3026,12 @@ def select_mla_tiles(
         fwd.batch_size * ceil_div(fwd.max_seqlen_q * rows_per_token, m_rows),
         ceil_div(fwd.total_q * rows_per_token, m_rows) + partial_tiles,
     )
-    max_splits = min(128, max(1, num_n_blocks // min_blocks))
-    num_splits = num_splits_heuristic(num_tiles, fwd.num_sms, num_n_blocks, max_splits)
+    if fwd.head_dim == 128 and fwd.head_dim_v == 512:
+        max_splits = _cap_splits_for_partial_mem(32, fwd)
+        num_splits = _hd512_num_splits_heuristic(num_tiles, fwd.num_sms, num_n_blocks, max_splits)
+    else:
+        max_splits = _cap_splits_for_partial_mem(min(128, max(1, num_n_blocks // min_blocks)), fwd)
+        num_splits = num_splits_heuristic(num_tiles, fwd.num_sms, num_n_blocks, max_splits)
     return tile_m, tile_n, q_stage, num_splits
 
 
@@ -2074,12 +3039,53 @@ def select_mla_tiles(
 def select_mla_fwd_config(inputs: MlaFwdHeuristicInputs) -> MlaFwdConfig:
     """Select one fully resolved MLA forward config from host-visible metadata."""
     fwd = inputs.fwd
+    _validate_max_splitkv_partial_bytes(fwd.max_splitkv_partial_bytes)
+    if fwd.device_capacity == 12 and fwd.head_dim == 128 and fwd.head_dim_v == 512:
+        if inputs.is_fp8 or inputs.has_descale or inputs.is_topk_gather:
+            raise ValueError("SM120 (128, 512) MLA decode supports BF16/FP16 dense/paged only")
+        can_pack = inputs.nheads_per_kv > 1 and 16 % inputs.nheads_per_kv == 0
+        if fwd.pack_gqa is True and not can_pack:
+            raise ValueError(
+                f"SM120 (128, 512) MLA pack_gqa=True requires 1 < qhead_per_kvhead dividing "
+                f"tile_m=16, got {inputs.nheads_per_kv}"
+            )
+        pack_gqa = can_pack if fwd.pack_gqa is None else fwd.pack_gqa
+        tile_m, tile_n = 16, 32
+        est_seqlen_q = (
+            ceil_div(fwd.total_q, fwd.batch_size)
+            if not fwd.has_max_seqlen_q_hint and fwd.batch_size > 0
+            else fwd.max_seqlen_q
+        )
+        packed_q = est_seqlen_q * (inputs.nheads_per_kv if pack_gqa else 1)
+        num_m_blocks = ceil_div(packed_q, tile_m)
+        heads_per_m_block = 1 if pack_gqa else inputs.nheads_per_kv
+        num_tiles = fwd.batch_size * fwd.num_heads_kv * heads_per_m_block * num_m_blocks
+        num_n_blocks = ceil_div(fwd.max_seqlen_k, tile_n)
+        num_splits = (
+            _sm120_hd512_num_splits(
+                num_tiles, fwd.num_sms, num_n_blocks, _cap_splits_for_partial_mem(32, fwd)
+            )
+            if inputs.auto_split
+            else max(1, fwd.requested_num_splits)
+        )
+        config = MlaFwdConfig(
+            kernel="1cta",
+            tile_m=tile_m,
+            tile_n=tile_n,
+            q_stage=1,
+            num_splits=num_splits,
+            pack_gqa=pack_gqa,
+            use_clc_scheduler=False,
+            s_ahead=False,
+        )
+        validate_mla_fwd_config(config, inputs)
+        return config
     use_1cta = mla_1cta_route(inputs, split_kv=inputs.auto_split)
     kernel: MlaKernel = (
         "2cta" if not use_1cta else "1cta_kb64" if can_use_mla_kb64(inputs) else "1cta"
     )
-    # Q rows per token. The provisional route fixes the padding: dense never pads and sparse
-    # never re-routes.
+    # Q rows per token. The provisional route fixes the padding: sparse never re-routes, and the
+    # dense 2CTA head padding (mla_2cta_pads_dense_qheads) leaves the 2CTA tiles unchanged.
     qhead_tile = inputs.nheads_per_kv
     if mla_tiles_sparse_heads(inputs):
         min_tile = MLA_2CTA_SPARSE_HEAD_TILE if kernel == "2cta" else MLA_1CTA_SPARSE_HEAD_TILE
@@ -2156,8 +3162,44 @@ def select_mla_fwd_config(inputs: MlaFwdHeuristicInputs) -> MlaFwdConfig:
 def validate_mla_fwd_config(config: MlaFwdConfig, inputs: MlaFwdHeuristicInputs) -> None:
     """Reject MLA configs the kernels do not support."""
     fwd = inputs.fwd
-    if fwd.device_capacity not in (10, 11):
+    if fwd.device_capacity not in (10, 11) and not (
+        fwd.device_capacity == 12 and fwd.head_dim == 128 and fwd.head_dim_v == 512
+    ):
         raise ValueError(f"MLA (qv) forward requires SM100/SM110, got SM{fwd.device_capacity}")
+    if fwd.device_capacity == 12 and fwd.head_dim == 128 and fwd.head_dim_v == 512:
+        if inputs.is_fp8 or inputs.has_descale or inputs.is_topk_gather:
+            raise ValueError("SM120 (128, 512) MLA decode supports BF16/FP16 dense/paged only")
+        if fwd.pack_gqa is not None and fwd.pack_gqa != config.pack_gqa:
+            raise ValueError(
+                f"pack_gqa={fwd.pack_gqa} disagrees with config.pack_gqa={config.pack_gqa}"
+            )
+        if config.pack_gqa and not (inputs.nheads_per_kv > 1 and 16 % inputs.nheads_per_kv == 0):
+            raise ValueError(
+                f"SM120 (128, 512) MLA pack_gqa=True requires 1 < qhead_per_kvhead dividing "
+                f"tile_m=16, got {inputs.nheads_per_kv}"
+            )
+        if (config.tile_m, config.tile_n) != (16, 32):
+            raise ValueError(
+                f"SM120 (128, 512) MLA requires tile=(16, 32), got {(config.tile_m, config.tile_n)}"
+            )
+        if not 1 <= config.num_splits <= 256:
+            raise ValueError(f"num_splits must be in [1, 256], got {config.num_splits}")
+        expected = MlaFwdConfig(
+            kernel="1cta",
+            tile_m=16,
+            tile_n=32,
+            q_stage=1,
+            num_splits=config.num_splits,
+            pack_gqa=config.pack_gqa,
+            use_clc_scheduler=False,
+            s_ahead=False,
+        )
+        if config != expected:
+            raise ValueError(
+                f"SM120 (128, 512) MLA does not support extra config overrides: "
+                f"expected {expected}, got {config}"
+            )
+        return
     kernel = config.kernel
     if kernel not in ("2cta", "1cta", "1cta_kb64"):
         raise ValueError(f"Unknown MLA kernel {kernel!r}")
@@ -2181,11 +3223,23 @@ def validate_mla_fwd_config(config: MlaFwdConfig, inputs: MlaFwdHeuristicInputs)
             f"The MLA kernels need 1 to 128 Q heads per KV head, got {inputs.nheads_per_kv}"
         )
     if kernel == "2cta":
-        # Sparse heads are padded to 128; dense packed heads must divide the cluster tile.
-        if config.pack_gqa and not inputs.is_topk_gather and 128 % inputs.nheads_per_kv != 0:
+        # Sparse heads are padded to 128, as are some dense MQA head counts
+        # (mla_2cta_pads_dense_qheads); other dense packed heads must divide the cluster tile.
+        if (
+            config.pack_gqa
+            and not inputs.is_topk_gather
+            and 128 % inputs.nheads_per_kv != 0
+            and not mla_2cta_pads_dense_qheads(inputs.nheads_per_kv, fwd.num_heads_kv)
+        ):
             raise ValueError(
-                "The 2CTA MLA kernel with pack_gqa=True needs Q heads per KV head to divide "
-                f"128, got {inputs.nheads_per_kv}"
+                "The 2CTA MLA kernel with pack_gqa=True needs Q heads per KV head that divide "
+                "128, or a single KV head, got "
+                f"{inputs.nheads_per_kv} Q heads per KV head and {fwd.num_heads_kv} KV heads"
+            )
+        if fwd.head_dim == 128:
+            raise ValueError(
+                "head_dim=128 with qv is only supported by the 1CTA MLA kernel "
+                "(FLASH_ATTENTION_MLA_1CTA=1 or unset)"
             )
         if inputs.is_fp8 or inputs.has_descale or config.num_splits > 1:
             raise ValueError(
@@ -2199,6 +3253,16 @@ def validate_mla_fwd_config(config: MlaFwdConfig, inputs: MlaFwdHeuristicInputs)
             "The 1CTA MLA kernel supports sparse MLA only up to 64 Q heads, and training only "
             "with gather_bwd_recompute_p"
         )
+    if fwd.head_dim == 128 and not inputs.is_fp8:
+        if kernel != "1cta_kb64":
+            raise ValueError(
+                "16-bit head_dim=128 with qv requires the 1CTA kb64 MLA kernel "
+                "(qhead_per_kvhead <= 64)"
+            )
+        if inputs.is_topk_gather:
+            raise ValueError(
+                "16-bit head_dim=128 with qv does not support top-k sparse gather (SMEM cap)"
+            )
     if kernel == "1cta_kb64":
         if not config.pack_gqa:
             raise ValueError("The 64-key-block MLA mainloop requires pack_gqa=True")
@@ -2255,7 +3319,7 @@ class Sm100BwdRegisters:
     empty: int
 
 
-# None for kernels that do not split registers by role (SM120, dedicated SM100 hdim 256).
+# None for kernels that do not split registers by role (SM120).
 BwdRegisters = Sm90BwdRegisters | Sm100BwdRegisters | None
 
 
@@ -2264,14 +3328,17 @@ class BwdConfig:
     """Fully resolved backward launch configuration.
 
     tile_m / tile_n are the main kernel's Q and KV tiles, which also size the preprocess,
-    postprocess, and accumulators. The dedicated SM100 hdim-256 kernels run fixed internal
-    tiles; its config records the 128x128 tiles the surrounding kernels use. SM90-only MMA
-    options (PdS stages, SdP_swapAB / AtomLayoutMSdP, dQ_single_wg) hold neutral values on
-    other architectures. cluster_size differs from use_2cta_instrs only for the dedicated
-    hdim-256 kernel, which always uses 2CTA instructions. pack_gqa (SM100 generic kernel only)
-    folds the query heads of a KV head into the Q tile (NOTE [bwd pack_gqa] in pack_gqa.py);
-    the preprocess then writes LSE_log2 / dPsum / dQaccum per KV head in packed row order and
-    the postprocess reads them that way.
+    postprocess, and accumulators. SM90-only MMA options (PdS stages, SdP_swapAB /
+    AtomLayoutMSdP, dQ_single_wg) hold neutral values on other architectures. cluster_size is
+    2 exactly with use_2cta_instrs. pack_factor (SM100 only, 1 = off) query heads of a KV head
+    share the Q tile rows (NOTE [bwd pack_gqa] in
+    pack_gqa.py); the preprocess then writes LSE_log2 / dPsum / dQaccum per scratch head
+    (num_heads / pack_factor) in packed row order and the postprocess reads them that way. A
+    KV head's remaining qhead_per_kvhead / pack_factor sub-groups are separate tiles whose
+    dK / dV go through the fp32 accumulate + postprocess, or, with head_loop (hdim 256), the
+    passes of one tile per KV head that keeps K / V resident and dK / dV in TMEM.
+    fold_LSE_dPsum folds the LSE / dPsum subtractions into the S / dP MMAs (NOTE [hdim64 LSE /
+    dPsum fold into the S / dP MMA] in flash_bwd_sm100.py).
     """
 
     device_capacity: int
@@ -2292,9 +3359,20 @@ class BwdConfig:
     use_2cta_instrs: bool
     cluster_size: int
     spt: bool
-    use_dedicated_hd256_kernel: bool
-    pack_gqa: bool
+    pack_factor: int
+    head_loop: bool
+    fold_LSE_dPsum: bool
     registers: BwdRegisters
+
+    @property
+    def pack_gqa(self) -> bool:
+        """Whether query heads are packed into the Q tile rows (pack_factor > 1)."""
+        return self.pack_factor > 1
+
+    @property
+    def hdim_multiple_of(self) -> int:
+        """Backward head-tile alignment; swapped SM90 dK/dV uses the 64-row WGMMA axis."""
+        return 64 if self.dKV_swapAB else 32
 
     @property
     def num_wg(self) -> int:
@@ -2305,11 +3383,12 @@ class BwdConfig:
 class BwdHeuristicInputs(NamedTuple):
     """Host metadata for backward config selection and validation.
 
-    Holds only the facts the policy reads. sparse_block_size_q / sparse_block_size_kv are the
-    caller's block_size, None when unset. num_sms, batch_size, the sequence bounds, and the
-    token totals feed only the SM100 GQA pack_gqa heuristic (bwd_pack_gqa_heuristic);
-    max_seqlen_q / max_seqlen_k fall back to the token totals for varlen calls without a
-    host bound, and num_sms is 0 where the heuristic does not run (bwd_selection_reads_num_sms).
+    Holds only the facts the policy reads. dtype is str(torch.dtype) of the inputs.
+    sparse_block_size_q / sparse_block_size_kv are the caller's block_size, None when unset. num_sms, batch_size, the sequence bounds, and the
+    token totals feed only the SM100 query-head fold chooser (select_bwd_fold and
+    bwd_pack_gqa_heuristic); max_seqlen_q / max_seqlen_k are the mean sequence length for
+    varlen calls without a host bound (the total, as an upper bound, refuses every causal
+    fold), and num_sms is 0 where the chooser does not run (bwd_selection_reads_num_sms).
     """
 
     device_arch: int
@@ -2317,6 +3396,7 @@ class BwdHeuristicInputs(NamedTuple):
     head_dim_v: int
     num_heads: int
     num_heads_kv: int
+    dtype: str
     num_sms: int = 0
     batch_size: int = 1
     max_seqlen_q: int = 1
@@ -2332,18 +3412,22 @@ class BwdHeuristicInputs(NamedTuple):
     sparse_block_size_kv: int | None = None
     sparse_spt: bool | None = None
     has_score_mod: bool = False
+    has_score_mod_bwd: bool = False
+    has_softcap: bool = False
+    zero_softmax_scale: bool = False
     has_mask_mod: bool = False
     has_learnable_sink: bool = False
     requested_V_in_regs: bool = False
     # FLASH_ATTENTION_BWD_TILE_N: 64 requests the SM100 2CTA 64-row KV tile; any value
-    # (64 or 128) also leaves pack_gqa off.
+    # (64 or 128) also leaves the query-head fold off.
     requested_tile_n: int | None = None
-    # FLASH_ATTENTION_BWD_PACK_GQA=0/1: replaces the pack_gqa heuristic where packing is
-    # supported; None leaves it to the heuristic.
-    requested_pack_gqa: bool | None = None
+    # FLASH_ATTENTION_BWD_PACK_GQA: 0 leaves the query heads unpacked, 1 packs where the fold
+    # is supported, 2 / 4 pack that many query heads per tile; None leaves it to the heuristic.
+    requested_pack_gqa: int | None = None
+    # FLASH_ATTENTION_BWD_HEAD_LOOP=0/1: forces the hdim 256 head loop off / on; None leaves it
+    # to the heuristic.
+    requested_head_loop: bool | None = None
     disable_2cta: bool = False
-    # FLASH_ATTENTION_HD256_GENERIC_BWD: SM100 hdim 256 on FlashAttentionBackwardSm100.
-    hd256_generic: bool = False
 
     @property
     def device_capacity(self) -> int:
@@ -2356,11 +3440,6 @@ class BwdHeuristicInputs(NamedTuple):
     @property
     def is_hdim256(self) -> bool:
         return self.head_dim == 256 and self.head_dim_v == 256
-
-    @property
-    def uses_dedicated_hd256_kernel(self) -> bool:
-        """SM100 hdim 256 runs the dedicated kernels unless FLASH_ATTENTION_HD256_GENERIC_BWD."""
-        return self.is_hdim256 and not self.hd256_generic
 
 
 def bwd_sparse_q_block_size(inputs: BwdHeuristicInputs) -> int | None:
@@ -2413,7 +3492,7 @@ def bwd_tile_hdim(head_dim: int) -> int:
 
 
 def can_use_bwd_2cta(inputs: BwdHeuristicInputs, *, tile_n: int) -> bool:
-    """Whether the SM100 generic backward supports 2CTA instructions for this problem."""
+    """Whether the SM100 backward supports 2CTA instructions for this problem."""
     # 2CTA tiles pair adjacent KV tiles, so a sparse KV block must cover an even count.
     sparse_ok = (
         not inputs.use_block_sparsity
@@ -2423,7 +3502,7 @@ def can_use_bwd_2cta(inputs: BwdHeuristicInputs, *, tile_n: int) -> bool:
 
 
 def can_use_bwd_tile_n_64(inputs: BwdHeuristicInputs, *, use_2cta_instrs: bool) -> bool:
-    """Whether the SM100 generic backward supports a 64-row KV tile per CTA.
+    """Whether the SM100 backward supports a 64-row KV tile per CTA.
 
     See NOTE [M=64 accumulator layout] in flash_bwd_sm100.py: only with 2CTA, for hdim 256
     (serial schedule) or the pipelined schedule (hdim <= 128) without block sparsity, where
@@ -2442,7 +3521,7 @@ def can_use_bwd_tile_n_64(inputs: BwdHeuristicInputs, *, use_2cta_instrs: bool) 
 
 
 def bwd_needs_2cta(inputs: BwdHeuristicInputs) -> str | None:
-    """Name the SM100 generic-backward problem that only the 2CTA serial schedule supports."""
+    """Name the SM100 backward problem that only the 2CTA serial schedule supports."""
     if inputs.is_hdim256:
         return "SM100 backward with head_dim=256"
     if bwd_tile_hdim(inputs.head_dim) == 192:
@@ -2452,21 +3531,29 @@ def bwd_needs_2cta(inputs: BwdHeuristicInputs) -> str | None:
     return None
 
 
-def can_use_bwd_pack_gqa(
-    inputs: BwdHeuristicInputs, *, tile_m: int, use_dedicated_hd256_kernel: bool
-) -> bool:
-    """Whether the SM100 backward supports packing the query heads of a KV head into the Q tile.
+class BwdFold(NamedTuple):
+    """How the SM100 backward folds the query heads of a KV head into tiles: pack_factor query
+    heads in the Q tile rows (1 = unpacked) and, with head_loop (hdim 256), one tile per KV head
+    that loops over its qhead_per_kvhead // pack_factor sub-groups in the CTA (NOTE [bwd
+    pack_gqa] in pack_gqa.py)."""
 
-    NOTE [bwd pack_gqa] (pack_gqa.py) scope: the generic SM100 kernel, qhead_per_kvhead > 1
-    dividing tile_m, without block sparsity, score_mod, mask_mod, or learnable_sink. softcap
-    does not count as a score_mod here.
+    pack_factor: int
+    head_loop: bool
+
+
+BWD_FOLD_OFF = BwdFold(1, False)
+
+
+def can_use_bwd_fold(inputs: BwdHeuristicInputs) -> bool:
+    """Whether the SM100 backward supports folding the query heads of a KV head into tiles.
+
+    NOTE [bwd pack_gqa] (pack_gqa.py) scope: SM100, qhead_per_kvhead > 1, without block
+    sparsity, score_mod, mask_mod, or learnable_sink. softcap does not count as a score_mod
+    here. A pack must also divide tile_m and qhead_per_kvhead (bwd_pack_fits).
     """
-    qhead_per_kvhead = inputs.qhead_per_kvhead
     return (
         inputs.device_capacity in (10, 11)
-        and not use_dedicated_hd256_kernel
-        and qhead_per_kvhead > 1
-        and tile_m % qhead_per_kvhead == 0
+        and inputs.qhead_per_kvhead > 1
         and not inputs.use_block_sparsity
         and not inputs.has_score_mod
         and not inputs.has_mask_mod
@@ -2474,15 +3561,40 @@ def can_use_bwd_pack_gqa(
     )
 
 
+def bwd_pack_fits(inputs: BwdHeuristicInputs, pack_factor: int, *, tile_m: int) -> bool:
+    """Whether pack_factor query heads per tile divide tile_m and qhead_per_kvhead."""
+    return (
+        pack_factor >= 1
+        and tile_m % pack_factor == 0
+        and inputs.qhead_per_kvhead % pack_factor == 0
+    )
+
+
+def can_use_bwd_head_loop(inputs: BwdHeuristicInputs, pack_factor: int) -> bool:
+    """The head loop needs hdim 256 (the serial 2CTA schedule) and more than one sub-group of
+    query heads per KV head left after the pack."""
+    return inputs.is_hdim256 and inputs.qhead_per_kvhead // pack_factor > 1
+
+
 def bwd_pack_gqa_heuristic(
-    inputs: BwdHeuristicInputs, *, tile_m: int, tile_n: int, cluster_size: int
+    inputs: BwdHeuristicInputs,
+    *,
+    tile_m: int,
+    tile_n: int,
+    cluster_size: int,
+    kv_group: int = 1,
 ) -> bool:
     """Whether the SM100 backward should pack the query heads of a KV head into the Q tile.
 
     Packing divides the tile count by qhead_per_kvhead. Its per-tile saving (K/V loaded once per
     KV head, dK/dV kept in TMEM, no fp32 dK/dV accumulate + postprocess) shrinks with seqlen_q,
     while the wave-quantization loss of the smaller grid can grow; measured on B200: ~25% gross
-    gain at 2k, ~7% at 8k, and a 3.5-wave packed grid loses ~13%.
+    gain at 2k, ~7% at 8k, and a 3.5-wave packed grid loses ~13%. A partial pack of four or
+    more sub-groups (kv_group tiles per KV head, their dK / dV through the fp32 accumulate +
+    postprocess) keeps half of that saving: hdim 128 / 64 MQA 16/1 and GQA 32/2 pack 4
+    (kv_group 4 / 8) causal gain +7..+10% at 2k, +1..+5% at 4k and lose 2..3% at 8k, where the
+    full-pack model still packs; two sub-groups keep the saving (hdim 192 GQA 32/8 pack 2 +3%
+    at 8k causal, hdim 128 GQA 64/8 pack 4 within 2% of unpacked there).
 
     A packed tile also loops over qhead_per_kvhead times more Q rows, so the longest packed CTA
     runs qh * ceil(seqlen_q / tile_m) iterations (every KV tile, or the first one with causal).
@@ -2520,6 +3632,8 @@ def bwd_pack_gqa_heuristic(
     ctas_unpacked = batch_size * inputs.num_heads * n_blocks_kv * cluster_size
     ctas_packed = batch_size * inputs.num_heads_kv * n_blocks_kv * cluster_size
     gain = 0.25 * 2048 / max(seqlen_q, 1)
+    if kv_group >= 4:
+        gain *= 0.5
     if inputs.causal or inputs.local:
         # causal / local tiles are uneven and the qh-times longer packed tiles balance
         # worse at the tail: smaller gain, and only pack with a margin
@@ -2528,40 +3642,228 @@ def bwd_pack_gqa_heuristic(
     return gain > wave_loss(ctas_packed) - wave_loss(ctas_unpacked)
 
 
-def select_bwd_pack_gqa(
+# Fold rules of select_bwd_fold, measured on B200 (the cells are in PR #3059).
+_BWD_MAX_PACK = 4  # wider packs lose from 2k on (causal MQA 16/1, GQA 32/2, 64/8: -3..-38%)
+_BWD_CHAIN_WASTE_MAX = 0.03  # deterministic causal: largest fold whose dQ-chain waste stays under
+_BWD_LOOP_DENSE_TRIPS_X_MBLOCKS = 64  # deterministic causal: the head loop serializes past this
+_BWD_LOOP_VARLEN_TRIPS_X_MBLOCKS = 96  # (the varlen LPT schedule tolerates more trips)
+_BWD_WIDE_PACK_MBLOCKS_X_HDIM = 4096  # 2-CTA deterministic causal: pack 4 steps down to pack 2
+_BWD_WIDE_PACK_SLOW_MBLOCKS = 32  # hdim 192 causal: a partial pack 4 steps down to pack 2
+
+
+def bwd_fold_heads(cand: BwdFold, qhead_per_kvhead: int) -> int:
+    """Query heads of a KV head one tile covers under the fold: the pack, times the sub-groups
+    the head loop walks."""
+    return cand.pack_factor * (qhead_per_kvhead // cand.pack_factor if cand.head_loop else 1)
+
+
+def bwd_fold_forced(cand: BwdFold, inputs: BwdHeuristicInputs) -> bool:
+    """Whether the env knobs force the candidate: FLASH_ATTENTION_BWD_HEAD_LOOP=1 a looped one,
+    FLASH_ATTENTION_BWD_PACK_GQA >= 1 a packed one. A forced candidate skips the heuristic and
+    the deterministic rules, so it needs no SM count."""
+    return (cand.head_loop and inputs.requested_head_loop is True) or (
+        cand.pack_factor > 1
+        and inputs.requested_pack_gqa is not None
+        and inputs.requested_pack_gqa >= 1
+    )
+
+
+def bwd_fold_candidates(inputs: BwdHeuristicInputs, *, tile_m: int) -> list[BwdFold]:
+    """The SM100 backward fold candidates select_bwd_fold chooses from, largest fold first;
+    empty when none applies (an odd qhead_per_kvhead off hdim 256, or the env knobs exclude
+    them all), the caller then stays unpacked without reading the SM count.
+
+    With the head loop (hdim 256): pack 2 + loop over the other sub-groups (fold =
+    qhead_per_kvhead), loop only, pack 4, pack 2. Without it: the packs from the largest power
+    of two dividing qhead_per_kvhead (at most _BWD_MAX_PACK) down to 2 (the other sub-groups go
+    through the dK / dV postprocess). FLASH_ATTENTION_BWD_PACK_GQA 0 keeps the unpacked
+    candidates, 2 / 4 that pack only; FLASH_ATTENTION_BWD_HEAD_LOOP keeps the looped or the
+    unlooped ones. Equal folds: pack 2 (+ loop) before the unpacked loop before a wider pack.
+    """
+    qh = inputs.qhead_per_kvhead
+    head_loop_possible = inputs.is_hdim256
+    pack_override, loop_override = inputs.requested_pack_gqa, inputs.requested_head_loop
+
+    def fits(pack):
+        return bwd_pack_fits(inputs, pack, tile_m=tile_m)
+
+    candidates = []
+    if pack_override is not None and pack_override > 1:
+        pack = pack_override
+        if fits(pack):
+            if head_loop_possible and loop_override is True and qh // pack > 1:
+                candidates.append(BwdFold(pack, True))
+            candidates.append(BwdFold(pack, False))
+    elif head_loop_possible:
+        for pack in (2, 4):
+            if fits(pack):
+                if pack == 2 and qh // pack > 1:
+                    candidates.append(BwdFold(pack, True))
+                candidates.append(BwdFold(pack, False))
+        candidates.append(BwdFold(1, True))
+    else:
+        pack = min(qh & -qh, tile_m, _BWD_MAX_PACK)
+        while pack > 1:
+            candidates.append(BwdFold(pack, False))
+            pack //= 2
+
+    def allowed(cand):
+        if loop_override is not None and cand.head_loop != loop_override:
+            return False
+        return pack_override != 0 or cand.pack_factor == 1
+
+    candidates = [cand for cand in candidates if allowed(cand)]
+    candidates.sort(
+        key=lambda cand: (-bwd_fold_heads(cand, qh), cand.pack_factor != 2, not cand.head_loop)
+    )
+    return candidates
+
+
+def select_bwd_fold(
     inputs: BwdHeuristicInputs,
     *,
     tile_m: int,
     tile_n: int,
     cluster_size: int,
-    use_dedicated_hd256_kernel: bool,
-) -> bool:
-    """SM100 backward pack_gqa: off when FLASH_ATTENTION_BWD_TILE_N is set or unsupported, else
-    FLASH_ATTENTION_BWD_PACK_GQA if given, else bwd_pack_gqa_heuristic."""
-    if inputs.requested_tile_n is not None or not can_use_bwd_pack_gqa(
-        inputs, tile_m=tile_m, use_dedicated_hd256_kernel=use_dedicated_hd256_kernel
-    ):
-        return False
-    if inputs.requested_pack_gqa is not None:
-        return inputs.requested_pack_gqa
-    return bwd_pack_gqa_heuristic(inputs, tile_m=tile_m, tile_n=tile_n, cluster_size=cluster_size)
+) -> BwdFold:
+    """SM100 backward query-head fold, off when FLASH_ATTENTION_BWD_TILE_N is set or the fold
+    is unsupported (can_use_bwd_fold).
+
+    Candidates: bwd_fold_candidates, largest fold first. The first one bwd_pack_gqa_heuristic
+    accepts for its own tile count wins: a smaller fold has a shorter critical path and a
+    bigger grid.
+
+    Deterministic causal adds the dQ semaphore chains over the n_blocks of a (batch, scratch
+    head): a co-resident later tile of a chain is held to the pace of the earlier one, so the
+    looped candidates are dropped once the loop walks too many sub-groups through the chains
+    (_BWD_LOOP_*), a 2-CTA pack 4 steps down to pack 2 once its chain hops cost more than its
+    K / V saving (_BWD_WIDE_PACK_MBLOCKS_X_HDIM), and the largest fold whose chain waste
+    (co-resident tiles per chain - 1) * 2 * tile_m / seqlen_q stays under _BWD_CHAIN_WASTE_MAX
+    wins, else the smallest accepted fold. Off the deterministic path the hdim 192 kernel
+    steps a partial pack 4 down to pack 2 as well (_BWD_WIDE_PACK_SLOW_MBLOCKS).
+
+    requested_pack_gqa (FLASH_ATTENTION_BWD_PACK_GQA: 0 off, 1 on, 2 / 4 that pack) and
+    requested_head_loop (FLASH_ATTENTION_BWD_HEAD_LOOP) force or exclude candidates
+    (bwd_fold_candidates, bwd_fold_forced); forced candidates skip the heuristic and the
+    deterministic rules.
+    """
+    if inputs.requested_tile_n is not None or not can_use_bwd_fold(inputs):
+        return BWD_FOLD_OFF
+    candidates = bwd_fold_candidates(inputs, tile_m=tile_m)
+    if not candidates:
+        return BWD_FOLD_OFF
+    qh = inputs.qhead_per_kvhead
+    seqlen_q = inputs.max_seqlen_q
+    m_blocks = ceil_div(seqlen_q, tile_m)
+    head_loop_possible = inputs.is_hdim256
+    pack_override, loop_override = inputs.requested_pack_gqa, inputs.requested_head_loop
+
+    def fold(cand):
+        return bwd_fold_heads(cand, qh)
+
+    def forced(cand):
+        return bwd_fold_forced(cand, inputs)
+
+    def accepted(cand):
+        # the heuristic sees the fold as the packed group: one tile per fold query heads
+        return forced(cand) or bwd_pack_gqa_heuristic(
+            inputs._replace(num_heads_kv=inputs.num_heads // fold(cand)),
+            tile_m=tile_m,
+            tile_n=tile_n,
+            cluster_size=cluster_size,
+            # off hdim 256 a pack below qhead_per_kvhead pays the dK / dV postprocess
+            kv_group=1 if head_loop_possible else qh // fold(cand),
+        )
+
+    no_override = pack_override is None and loop_override is None
+    det_causal = inputs.causal and inputs.deterministic and no_override
+    nondet_causal = inputs.causal and not inputs.deterministic and no_override
+    num_clusters = max(1, inputs.num_sms // cluster_size)
+
+    def chain_waste(cand):
+        chains = max(1, inputs.batch_size * inputs.num_heads // fold(cand))
+        return max(0.0, num_clusters / chains - 1.0) * 2 * tile_m / max(seqlen_q, 1)
+
+    def loop_serialized(cand):
+        if not cand.head_loop:
+            return False
+        trips_x_m_blocks = (qh // cand.pack_factor) * m_blocks
+        if inputs.has_cu_seqlens:
+            return trips_x_m_blocks > _BWD_LOOP_VARLEN_TRIPS_X_MBLOCKS
+        return trips_x_m_blocks > _BWD_LOOP_DENSE_TRIPS_X_MBLOCKS
+
+    def wide_pack_steps_down(cand):
+        if cand.head_loop or cand.pack_factor <= 2 or cluster_size == 1:
+            return False
+        if det_causal:
+            return m_blocks * inputs.head_dim > _BWD_WIDE_PACK_MBLOCKS_X_HDIM
+        return (
+            nondet_causal
+            and inputs.head_dim > 128
+            and not head_loop_possible
+            and qh > cand.pack_factor
+            and m_blocks >= _BWD_WIDE_PACK_SLOW_MBLOCKS
+        )
+
+    ok = [cand for cand in candidates if accepted(cand)]
+    if det_causal and any(not cand.head_loop for cand in ok):
+        # only when an unlooped fold is available: without one (odd qhead_per_kvhead) the
+        # loop stays, one tile per query head with the dK / dV postprocess is far slower
+        ok = [cand for cand in ok if not loop_serialized(cand)]
+    if any(wide_pack_steps_down(cand) for cand in ok):
+        # pack 2 whether or not the heuristic took it for its own tile count (it halves the
+        # gain of a 4+ way partial pack): the saving is there at pack 2 too
+        keep = {cand for cand in ok if not wide_pack_steps_down(cand)} | {BwdFold(2, False)}
+        ok = [cand for cand in candidates if cand in keep]
+    for cand in ok:
+        if not det_causal or cand.head_loop or chain_waste(cand) <= _BWD_CHAIN_WASTE_MAX:
+            return cand
+    # deterministic causal: every fold waits on the chains; the smallest accepted fold still
+    # beats none
+    return ok[-1] if det_causal and ok else BWD_FOLD_OFF
 
 
 def bwd_selection_reads_num_sms(inputs: BwdHeuristicInputs) -> bool:
-    """Whether select_bwd_config reads inputs.num_sms: only bwd_pack_gqa_heuristic does, for SM100
-    calls that can pack and set neither FLASH_ATTENTION_BWD_TILE_N nor FLASH_ATTENTION_BWD_PACK_GQA.
+    """Whether select_bwd_config reads inputs.num_sms: only select_bwd_fold does, for SM100 calls
+    that can fold (no FLASH_ATTENTION_BWD_TILE_N) and leave a candidate to the heuristic, one
+    bwd_fold_candidates lists that the env knobs do not force (bwd_fold_forced). A call without
+    one (an odd qhead_per_kvhead off hdim 256, a forced pack) selects its config unpacked or
+    as forced.
 
     The interface looks the SM count up only then, so cross-compiling other calls needs no
     FLASH_ATTENTION_NUM_SMS.
     """
+    if inputs.requested_tile_n is not None or not can_use_bwd_fold(inputs):
+        return False
+    return any(
+        not bwd_fold_forced(cand, inputs)
+        for cand in bwd_fold_candidates(inputs, tile_m=SM100_BWD_TILE_M)
+    )
+
+
+def can_fold_LSE_dPsum(
+    inputs: BwdHeuristicInputs, *, tile_m: int, tile_n: int, cluster_size: int
+) -> bool:
+    """Whether the SM100 backward folds the LSE / dPsum subtractions into the S / dP MMAs.
+
+    NOTE [hdim64 LSE / dPsum fold into the S / dP MMA] (flash_bwd_sm100.py) scope: the generic
+    kernel's split_P_dS layout (1-CTA, 128 x 128 tiles, both head dims padded to 64), bf16, and
+    no block sparsity, score_mod, score_mod_bwd, or softcap. Selected wherever allowed; also MHA
+    and non-deterministic only, since GQA and deterministic mode measured slower. The fold
+    divides by softmax_scale, so softmax_scale=0 keeps the subtractions.
+    """
     return (
-        inputs.requested_tile_n is None
-        and inputs.requested_pack_gqa is None
-        and can_use_bwd_pack_gqa(
-            inputs,
-            tile_m=SM100_BWD_TILE_M,
-            use_dedicated_hd256_kernel=inputs.uses_dedicated_hd256_kernel,
-        )
+        inputs.device_capacity in (10, 11)
+        and cluster_size == 1
+        and (tile_m, tile_n) == (128, 128)
+        and bwd_tile_hdim(inputs.head_dim) == 64
+        and bwd_tile_hdim(inputs.head_dim_v) == 64
+        and inputs.dtype == "torch.bfloat16"
+        and inputs.qhead_per_kvhead == 1
+        and not inputs.deterministic
+        and not inputs.use_block_sparsity
+        and not (inputs.has_score_mod or inputs.has_score_mod_bwd or inputs.has_softcap)
+        and not inputs.zero_softmax_scale
     )
 
 
@@ -2620,6 +3922,57 @@ def select_sm90_bwd_tile(
 # fmt: on
 
 
+def fit_sm90_bwd_tile_to_block_sparsity(
+    fields: dict,
+    head_dim: int,
+    head_dim_v: int,
+    sparse_block_size_q: int,
+    sparse_block_size_kv: int,
+) -> dict:
+    """Shrink the SM90 backward tile fields to fit explicit sparse blocks.
+
+    As in the forward, sparse Q blocks may span multiple M tiles but tile_n must match the
+    sparse KV block. A smaller tile_n changes which GEMM dimension can sit on WGMMA's 64-row
+    M axis, so the swap and atom-layout flags follow the tile. Unsupported sizes are rejected
+    by normalize_block_sparse_config_bwd.
+    """
+    tile_m = fields["tile_m"]
+    if sparse_block_size_q % 64 != 0:
+        return fields
+    if sparse_block_size_q % tile_m != 0:
+        tile_m = 64
+
+    updates = {}
+    tile_n = sparse_block_size_kv
+    if 32 <= tile_n < fields["tile_n"] and tile_n % 16 == 0:
+        num_wg = fields["num_threads"] // 128 - 1
+        split_channels = all(ceil_div(d, 64) % num_wg == 0 for d in (head_dim, head_dim_v))
+        if (
+            not split_channels
+            and tile_n % 64 == 0
+            and fields["SdP_swapAB"]
+            and not fields["dKV_swapAB"]
+        ):
+            # Keep keys on WGMMA's 64-row axis.
+            updates.update(AtomLayoutMSdP=num_wg * 64 // tile_n, AtomLayoutNdKV=tile_n // 64)
+        elif split_channels or tile_n % (16 * num_wg) == 0:
+            # With swapped dK/dV, split channels when possible. Splitting keys instead
+            # requires a multiple of 16 keys per warp group for correct dK/dV.
+            tile_m = 64
+            updates.update(
+                SdP_swapAB=False,
+                AtomLayoutMSdP=1,
+                dKV_swapAB=True,
+                AtomLayoutNdKV=1 if split_channels else num_wg,
+            )
+        else:
+            return fields
+        updates["tile_n"] = tile_n
+    if tile_m != fields["tile_m"]:
+        updates.update(tile_m=tile_m, dQ_swapAB=False, AtomLayoutMdQ=1)
+    return fields | updates if updates else fields
+
+
 def select_sm100_bwd_registers(
     inputs: BwdHeuristicInputs, *, use_2cta_instrs: bool
 ) -> Sm100BwdRegisters:
@@ -2632,8 +3985,8 @@ def select_sm100_bwd_registers(
 
 
 # Architecture-specific options at their neutral values, for architectures that do not
-# expose them: the SM90 MMA options, and the SM100 2CTA and pack_gqa options. spt (SM90 and SM100) is
-# always bwd_spt(inputs) there and False on SM120.
+# expose them: the SM90 MMA options, and the SM100 2CTA, query-head fold, and LSE / dPsum fold
+# options. spt (SM90 and SM100) is always bwd_spt(inputs) there and False on SM120.
 _SM90_ONLY_NEUTRAL_FIELDS = dict(
     num_stages_PdS=1,
     SdP_swapAB=False,
@@ -2648,8 +4001,9 @@ _SM90_ONLY_NEUTRAL_FIELDS = dict(
 _SM100_ONLY_NEUTRAL_FIELDS = dict(
     use_2cta_instrs=False,
     cluster_size=1,
-    use_dedicated_hd256_kernel=False,
-    pack_gqa=False,
+    pack_factor=1,
+    head_loop=False,
+    fold_LSE_dPsum=False,
 )
 # The SM100 kernel launches 16 warps: dQ reduce, 2x compute, MMA, load, relay, and empty.
 SM100_BWD_THREADS_PER_CTA = 512
@@ -2692,6 +4046,14 @@ def select_bwd_config(inputs: BwdHeuristicInputs) -> BwdConfig:
                 V_in_regs=inputs.requested_V_in_regs,
                 spt=bwd_spt(inputs),
             )
+            if inputs.use_block_sparsity and inputs.sparse_block_size_kv is not None:
+                fields = fit_sm90_bwd_tile_to_block_sparsity(
+                    fields,
+                    inputs.head_dim,
+                    inputs.head_dim_v,
+                    bwd_sparse_q_block_size(inputs),
+                    inputs.sparse_block_size_kv,
+                )
             # Two MMA warp groups; with dQ_single_wg the one without dQ needs fewer registers.
             registers = (
                 Sm90BwdRegisters(mma=256, mma_no_dq=224, producer=24)
@@ -2699,10 +4061,9 @@ def select_bwd_config(inputs: BwdHeuristicInputs) -> BwdConfig:
                 else Sm90BwdRegisters(mma=240, mma_no_dq=240, producer=24)
             )
         case 10 | 11:
-            hd256_generic = inputs.is_hdim256 and inputs.hd256_generic
-            # hdim 256 on the generic kernel runs a 64-row KV tile per CTA (NOTE [M=64
-            # accumulator layout] in flash_bwd_sm100.py); the 2CTA decision sees that tile.
-            tile_n = 64 if hd256_generic else 128
+            # hdim 256 runs a 64-row KV tile per CTA (NOTE [M=64 accumulator layout] in
+            # flash_bwd_sm100.py); the 2CTA decision sees that tile.
+            tile_n = 64 if inputs.is_hdim256 else 128
             use_2cta_instrs = not inputs.disable_2cta and can_use_bwd_2cta(inputs, tile_n=tile_n)
             if (
                 inputs.requested_tile_n == 64
@@ -2710,34 +4071,26 @@ def select_bwd_config(inputs: BwdHeuristicInputs) -> BwdConfig:
                 and can_use_bwd_tile_n_64(inputs, use_2cta_instrs=use_2cta_instrs)
             ):
                 tile_n = 64
-            dedicated = inputs.uses_dedicated_hd256_kernel
-            # The dedicated hdim-256 kernel always uses 2CTA instructions; its cluster follows
-            # the generic 2CTA decision.
-            any_2cta = use_2cta_instrs or dedicated
             cluster_size = 2 if use_2cta_instrs else 1
+            fold = select_bwd_fold(
+                inputs, tile_m=SM100_BWD_TILE_M, tile_n=tile_n, cluster_size=cluster_size
+            )
             fields.update(
                 tile_m=SM100_BWD_TILE_M,
                 tile_n=tile_n,
-                num_stages_Q=1 if any_2cta else 2,
+                num_stages_Q=1 if use_2cta_instrs else 2,
                 num_stages_dO=1,
                 num_threads=SM100_BWD_THREADS_PER_CTA,
-                use_2cta_instrs=any_2cta,
+                use_2cta_instrs=use_2cta_instrs,
                 cluster_size=cluster_size,
                 spt=bwd_spt(inputs),
-                use_dedicated_hd256_kernel=dedicated,
-                pack_gqa=select_bwd_pack_gqa(
-                    inputs,
-                    tile_m=SM100_BWD_TILE_M,
-                    tile_n=tile_n,
-                    cluster_size=cluster_size,
-                    use_dedicated_hd256_kernel=dedicated,
+                pack_factor=fold.pack_factor,
+                head_loop=fold.head_loop,
+                fold_LSE_dPsum=can_fold_LSE_dPsum(
+                    inputs, tile_m=SM100_BWD_TILE_M, tile_n=tile_n, cluster_size=cluster_size
                 ),
             )
-            registers = (
-                None
-                if dedicated
-                else select_sm100_bwd_registers(inputs, use_2cta_instrs=use_2cta_instrs)
-            )
+            registers = select_sm100_bwd_registers(inputs, use_2cta_instrs=use_2cta_instrs)
         case 12:
             fields = sm120_bwd_fields(inputs)
             registers = None
@@ -2753,7 +4106,7 @@ def validate_bwd_registers(config: BwdConfig) -> None:
     registers = config.registers
     if config.device_capacity == 9:
         expected = Sm90BwdRegisters
-    elif config.device_capacity in (10, 11) and not config.use_dedicated_hd256_kernel:
+    elif config.device_capacity in (10, 11):
         expected = Sm100BwdRegisters
     else:
         expected = type(None)
@@ -2796,6 +4149,32 @@ def validate_bwd_registers(config: BwdConfig) -> None:
 
 # Per-CTA dynamic shared memory on SM90.
 SM90_SMEM_BYTES = 227 * 1024
+
+
+def sm90_fwd_tile_smem_bytes(
+    tile_m: int, tile_n: int, mma_pv_is_rs: bool, head_dim: int, head_dim_v: int
+) -> int:
+    """Bytes of FlashAttentionForwardSm90's SharedStorage (_get_shared_storage_cls), in order.
+
+    As the interface builds it: num_stages=1 above head dim 256 else 2, Q_in_regs=False,
+    2-byte elements.
+    """
+    element_bytes = 2  # FP16 / BF16
+    num_stages = 1 if max(head_dim, head_dim_v) > 256 else 2
+    tile_hdim, tile_hdimv = round_up(head_dim, 16), round_up(head_dim_v, 16)
+    buffers = (  # (bytes, alignment)
+        (8 * 2, 8),  # Q mbarriers
+        (8 * 2 * num_stages, 8),  # K mbarriers
+        (8 * 2 * num_stages, 8),  # V mbarriers
+        (tile_n * tile_hdimv * num_stages * element_bytes, 1024),  # sV
+        (tile_m * tile_hdim * element_bytes, 1024),  # sQ
+        (tile_n * tile_hdim * num_stages * element_bytes, 1024),  # sK
+        (0 if mma_pv_is_rs else tile_m * tile_n * element_bytes, 1024),  # sP
+    )
+    total = 0
+    for size, align in buffers:
+        total = round_up(total, align) + size
+    return round_up(total, 1024)  # the struct's size is a multiple of its alignment
 
 
 def sm90_bwd_smem_bytes(config: BwdConfig, tile_hdim: int, tile_hdimv: int) -> int:
@@ -2847,8 +4226,7 @@ def validate_sm90_bwd_mma(config: BwdConfig, inputs: BwdHeuristicInputs) -> None
             f"SM90 backward needs dO and PdS stages of 1 or num_stages_Q={Q_stage}, got "
             f"{(config.num_stages_dO, config.num_stages_PdS)}"
         )
-    # Swapped dK/dV accumulators put head_dim on WGMMA's 64-row M axis.
-    hdim_multiple_of = 64 if config.dKV_swapAB else 16
+    hdim_multiple_of = config.hdim_multiple_of
     tile_hdim = round_up(inputs.head_dim, hdim_multiple_of)
     tile_hdimv = round_up(inputs.head_dim_v, hdim_multiple_of)
     num_wg_dQ = 1 if config.dQ_single_wg else num_wg
@@ -2900,10 +4278,11 @@ def validate_bwd_config(config: BwdConfig, inputs: BwdHeuristicInputs) -> None:
         )
     if config.num_stages_Q < 1 or config.num_stages_dO < 1 or config.num_stages_PdS < 1:
         raise ValueError("Pipeline stage counts must be positive")
-    if capacity not in (10, 11) and any(
-        getattr(config, name) != value for name, value in _SM100_ONLY_NEUTRAL_FIELDS.items()
-    ):
-        raise ValueError(f"SM{capacity} backward does not support SM100 2CTA or pack_gqa options")
+    sm100_only = [
+        name for name, value in _SM100_ONLY_NEUTRAL_FIELDS.items() if getattr(config, name) != value
+    ]
+    if capacity not in (10, 11) and sm100_only:
+        raise ValueError(f"SM{capacity} backward does not support the SM100 options {sm100_only}")
     if capacity != 12 and config.spt != bwd_spt(inputs):
         raise ValueError(
             f"SM{capacity} backward needs spt={bwd_spt(inputs)} (deterministic dQ lock order)"
@@ -2929,58 +4308,59 @@ def validate_bwd_config(config: BwdConfig, inputs: BwdHeuristicInputs) -> None:
             raise ValueError(f"SM100 backward launches {SM100_BWD_THREADS_PER_CTA} threads")
         if config.num_stages_Q != (1 if config.use_2cta_instrs else 2) or config.num_stages_dO != 1:
             raise ValueError("SM100 backward uses 2 Q stages (1 with 2CTA) and 1 dO stage")
-        if config.pack_gqa and not can_use_bwd_pack_gqa(
-            inputs,
-            tile_m=config.tile_m,
-            use_dedicated_hd256_kernel=config.use_dedicated_hd256_kernel,
-        ):
+        if (config.pack_factor > 1 or config.head_loop) and not can_use_bwd_fold(inputs):
             raise ValueError(
-                "SM100 backward pack_gqa needs the generic kernel, qhead_per_kvhead > 1 dividing "
-                f"tile_m={config.tile_m}, and no block sparsity, score_mod, mask_mod, or "
+                "SM100 backward query-head folds (pack_factor > 1, head_loop) need "
+                "qhead_per_kvhead > 1 and no block sparsity, score_mod, mask_mod, or "
                 "learnable_sink"
             )
-        if config.use_dedicated_hd256_kernel:
-            if not inputs.is_hdim256:
-                raise ValueError("The dedicated SM100 backward kernel requires head_dim=256")
-            if not config.use_2cta_instrs or config.cluster_size not in (1, 2):
-                raise ValueError(
-                    "The dedicated SM100 hdim-256 backward needs 2CTA instructions "
-                    "and cluster_size 1 or 2"
+        if not bwd_pack_fits(inputs, config.pack_factor, tile_m=config.tile_m):
+            raise ValueError(
+                f"SM100 backward pack_factor={config.pack_factor} must divide "
+                f"tile_m={config.tile_m} and qhead_per_kvhead={inputs.qhead_per_kvhead}"
+            )
+        if config.head_loop and not can_use_bwd_head_loop(inputs, config.pack_factor):
+            raise ValueError(
+                "SM100 backward head_loop needs head_dim 256 and more than one sub-group of "
+                "query heads per KV head after the pack"
+            )
+        if config.cluster_size != (2 if config.use_2cta_instrs else 1):
+            raise ValueError("SM100 backward uses cluster_size=2 exactly with 2CTA")
+        if config.tile_m != 128 or config.tile_n not in (64, 128):
+            raise ValueError(
+                f"SM100 backward requires tile_m=128 and tile_n in (64, 128), "
+                f"got {(config.tile_m, config.tile_n)}"
+            )
+        config_kv_subtile_factor(config, inputs)
+        can_2cta = can_use_bwd_2cta(inputs, tile_n=config.tile_n)
+        needs_2cta = bwd_needs_2cta(inputs)
+        if needs_2cta is not None and not config.use_2cta_instrs:
+            reason = (
+                "2CTA was disabled by request"
+                if inputs.disable_2cta or can_2cta
+                else (
+                    f"sparse_block_size[1] must cover an even number of "
+                    f"tile_n={config.tile_n} tiles; got factor "
+                    f"{config_kv_subtile_factor(config, inputs)}"
                 )
-            if (config.tile_m, config.tile_n) != (128, 128):
-                raise ValueError("The dedicated SM100 hdim-256 backward uses 128x128 tiles")
-            # The dedicated kernel checks the sparse KV size against tile_n like the generic one.
-            config_kv_subtile_factor(config, inputs)
-        else:
-            if config.cluster_size != (2 if config.use_2cta_instrs else 1):
-                raise ValueError("SM100 backward uses cluster_size=2 exactly with 2CTA")
-            if config.tile_m != 128 or config.tile_n not in (64, 128):
-                raise ValueError(
-                    f"SM100 backward requires tile_m=128 and tile_n in (64, 128), "
-                    f"got {(config.tile_m, config.tile_n)}"
-                )
-            config_kv_subtile_factor(config, inputs)
-            can_2cta = can_use_bwd_2cta(inputs, tile_n=config.tile_n)
-            needs_2cta = bwd_needs_2cta(inputs)
-            if needs_2cta is not None and not config.use_2cta_instrs:
-                reason = (
-                    "2CTA was disabled by request"
-                    if inputs.disable_2cta or can_2cta
-                    else (
-                        f"sparse_block_size[1] must cover an even number of "
-                        f"tile_n={config.tile_n} tiles; got factor "
-                        f"{config_kv_subtile_factor(config, inputs)}"
-                    )
-                )
-                raise ValueError(f"{needs_2cta} requires 2CTA; {reason}.")
-            if config.use_2cta_instrs and not can_2cta:
-                raise ValueError("2CTA instructions are not supported for this backward problem")
-            if config.tile_n == 64 and not can_use_bwd_tile_n_64(
-                inputs, use_2cta_instrs=config.use_2cta_instrs
-            ):
-                raise ValueError("tile_n=64 is not supported for this SM100 backward problem")
-            if inputs.is_hdim256 and config.tile_n != 64:
-                raise ValueError("SM100 generic backward with head_dim=256 needs tile_n=64")
+            )
+            raise ValueError(f"{needs_2cta} requires 2CTA; {reason}.")
+        if config.use_2cta_instrs and not can_2cta:
+            raise ValueError("2CTA instructions are not supported for this backward problem")
+        if config.tile_n == 64 and not can_use_bwd_tile_n_64(
+            inputs, use_2cta_instrs=config.use_2cta_instrs
+        ):
+            raise ValueError("tile_n=64 is not supported for this SM100 backward problem")
+        if inputs.is_hdim256 and config.tile_n != 64:
+            raise ValueError("SM100 backward with head_dim=256 needs tile_n=64")
+        if config.fold_LSE_dPsum and not can_fold_LSE_dPsum(
+            inputs, tile_m=config.tile_m, tile_n=config.tile_n, cluster_size=config.cluster_size
+        ):
+            raise ValueError(
+                "SM100 backward fold_LSE_dPsum needs the 1-CTA 128x128 kernel with head dims "
+                "padded to 64, bf16, MHA, non-deterministic, and no block sparsity, score_mod, "
+                "score_mod_bwd, or softcap"
+            )
     sparse_q = bwd_sparse_q_block_size(inputs)
     if sparse_q is not None and (sparse_q <= 0 or sparse_q % config.tile_m != 0):
         raise ValueError(

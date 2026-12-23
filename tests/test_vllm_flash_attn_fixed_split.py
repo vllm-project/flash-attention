@@ -164,61 +164,87 @@ def test_fixed_split_prefill_eq_decode_and_chunks_raw_bits(
 
 @torch.inference_mode()
 def test_fixed_split_signed_zero_and_poisoned_workspace() -> None:
-    num_heads, num_kv_heads, head_size = 8, 8, 128
+    num_heads, num_kv_heads, head_size = 4, 4, 128
     page_size = 16
     stride = 1024
-    seqlens = [128, 1500]
+    seqlen = 1500
+    row = 127
+    num_splits = 2
     k_cache, v_cache, block_table = _alloc_paged_kv(
-        seqlens, page_size, num_kv_heads, head_size, torch.bfloat16, seed=7
+        [seqlen], page_size, num_kv_heads, head_size, torch.bfloat16, seed=7
     )
-    # Force exact -0.0 values in V to exercise single-split signed-zero preservation.
-    v_cache.fill_(torch.tensor(-0.0, dtype=torch.bfloat16))
-    q = torch.ones(2, num_heads, head_size, dtype=torch.bfloat16, device="cuda")
-    cu_q = torch.tensor([0, 1, 2], dtype=torch.int32, device="cuda")
-    seq_k = torch.tensor(seqlens, dtype=torch.int32, device="cuda")
+    # Construct a real -0.0f partial entering FlashAttnFwdCombine:
+    # q=0, k=0, v[0]=-2^-126 (smallest negative normal BF16, 0x8080), v[1:]=0.
+    # For causal row=127 (128 keys), inv_sum=2^-7 and (-2^-126)*2^-7=-2^-133
+    # flushes to exact -0.0f (0x80000000) under --use_fast_math (FTZ), while
+    # split 1 is causally masked (lse_accum[1, :, row] == -inf, max_valid_m == 0).
+    k_cache.zero_()
+    v_cache.zero_()
+    neg_min_normal = torch.tensor(0x8080, dtype=torch.uint16, device="cuda").view(
+        torch.bfloat16
+    )
+    v_cache[block_table[0, 0], 0] = neg_min_normal
+    q = torch.zeros(seqlen, num_heads, head_size, dtype=torch.bfloat16, device="cuda")
+    cu_q = torch.tensor([0, seqlen], dtype=torch.int32, device="cuda")
+    seq_k = torch.tensor([seqlen], dtype=torch.int32, device="cuda")
 
-    num_splits = 4
-    cap = 64
     out_accum = torch.full(
-        (num_splits, num_heads, cap, head_size), float("nan"), dtype=torch.float32, device="cuda"
+        (num_splits, num_heads, seqlen, head_size),
+        float("nan"),
+        dtype=torch.float32,
+        device="cuda",
     )
     lse_accum = torch.full(
-        (num_splits, num_heads, cap), float("nan"), dtype=torch.float32, device="cuda"
+        (num_splits, num_heads, seqlen),
+        float("nan"),
+        dtype=torch.float32,
+        device="cuda",
     )
     out_split, lse_split = _run(
-        q, k_cache, v_cache, cu_q, seq_k, block_table, 1, 4096,
+        q, k_cache, v_cache, cu_q, seq_k, block_table, seqlen, seqlen,
         num_splits=num_splits, fixed_split_size=stride, aot_schedule=True,
         split_workspace=(out_accum, lse_accum),
     )
+    assert torch.isfinite(out_split).all()
+    assert torch.isfinite(lse_split).all()
+    assert (out_accum[0, :, row, :].view(torch.uint32) == 0x80000000).all()
+    assert torch.isneginf(lse_accum[1, :, row]).all()
+
     out_unsplit, lse_unsplit = _run(
-        q[:1],
+        q[row : row + 1],
         k_cache,
         v_cache,
         torch.tensor([0, 1], dtype=torch.int32, device="cuda"),
-        seq_k[:1],
+        torch.tensor([row + 1], dtype=torch.int32, device="cuda"),
         block_table[:1],
         1,
-        stride,
+        row + 1,
         num_splits=1,
         fixed_split_size=stride,
         aot_schedule=True,
     )
     # Raw uint16 equality catches -0.0 vs +0.0.
-    assert torch.equal(_raw_view(out_split[:1]), _raw_view(out_unsplit))
-    assert torch.equal(_raw_view(lse_split[:, :1]), _raw_view(lse_unsplit))
-    assert (_raw_view(out_split[:1]) == 0x8000).all()
+    assert (_raw_view(out_unsplit) == 0x8000).all()
+    assert (_raw_view(out_split[row : row + 1]) == 0x8000).all()
+    assert torch.equal(_raw_view(out_split[row : row + 1]), _raw_view(out_unsplit))
+    assert torch.equal(_raw_view(lse_split[:, row : row + 1]), _raw_view(lse_unsplit))
 
     # Reuse poisoned workspace on second call with default path (preserve_single_split_bits=False).
     out_accum.fill_(12345.0)
     lse_accum.fill_(12345.0)
     out_def, lse_def = _run(
-        q, k_cache, v_cache, cu_q, seq_k, block_table, 1, 4096,
+        q, k_cache, v_cache, cu_q, seq_k, block_table, seqlen, seqlen,
         num_splits=num_splits, fixed_split_size=0, aot_schedule=True,
+        split_workspace=(out_accum, lse_accum),
     )
-    assert out_def.shape == (2, num_heads, head_size)
-    assert lse_def.shape == (num_heads, 2)
+    assert out_def.shape == (seqlen, num_heads, head_size)
+    assert lse_def.shape == (num_heads, seqlen)
+    assert torch.isfinite(out_def).all()
+    assert torch.isfinite(lse_def).all()
+    assert (out_accum[0, :, row, :].view(torch.uint32) == 0x80000000).all()
+    assert torch.isneginf(lse_accum[1, :, row]).all()
     # Default path retains original += scale * partial behavior (+0.0 for -0.0 input).
-    assert (_raw_view(out_def[:1]) == 0x0000).all()
+    assert (_raw_view(out_def[row : row + 1]) == 0x0000).all()
 
 
 @torch.inference_mode()

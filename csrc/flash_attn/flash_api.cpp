@@ -123,8 +123,12 @@ void set_params_fprop(Flash_fwd_params &params,
         params.v_batch_stride = v.stride(0);
         params.o_batch_stride = out.stride(0);
         if (seqlenq_ngroups_swapped) {
-             params.q_batch_stride *= seqlen_q;
-             params.o_batch_stride *= seqlen_q;
+            if (q.dim() == 3) {
+                params.q_batch_stride *= seqlen_q;
+            }
+            if (out.dim() == 3) {
+                params.o_batch_stride *= seqlen_q;
+            }
         }
     }
 
@@ -646,14 +650,20 @@ mha_varlen_fwd(Tensor q,  // total_q x num_heads x head_size, total_q := \sum_{i
     // H/t Daniel Haziza
     const int seqlenq_ngroups_swapped = max_seqlen_q == 1 && num_heads > num_heads_k && window_size_left < 0 && window_size_right < 0 && p_dropout == 0.f && head_size % 8 == 0 && !alibi_slopes_.has_value();
     const int ngroups = num_heads / num_heads_k;
+    bool q_zero_copy = false;
     if (seqlenq_ngroups_swapped) {
-        q = torch::stable::reshape(torch::stable::transpose(torch::stable::reshape(q, {batch_size, num_heads_k, ngroups, head_size}), 1, 2), {batch_size * ngroups, num_heads_k, head_size});
+        if (q.size(0) == batch_size && q.stride(1) == head_size && q.stride(0) % 8 == 0 && reinterpret_cast<uintptr_t>(q.data_ptr()) % 16 == 0) {
+            q = torch::stable::transpose(torch::stable::view(q, {batch_size, num_heads_k, ngroups, head_size}), 1, 2);
+            q_zero_copy = true;
+        } else {
+            q = torch::stable::reshape(torch::stable::transpose(torch::stable::reshape(q, {batch_size, num_heads_k, ngroups, head_size}), 1, 2), {batch_size * ngroups, num_heads_k, head_size});
+        }
         max_seqlen_q = ngroups;
         num_heads = num_heads_k;
         cu_seqlens_q_d = nullptr;
     }
 
-    const int total_q = q.size(0);
+    const int total_q = q_zero_copy ? batch_size * max_seqlen_q : q.size(0);
 
     STD_TORCH_CHECK(batch_size > 0, "batch size must be positive");
     STD_TORCH_CHECK(head_size <= 256, "FlashAttention forward only supports head dimension at most 256");
@@ -663,7 +673,11 @@ mha_varlen_fwd(Tensor q,  // total_q x num_heads x head_size, total_q := \sum_{i
     if (window_size_left >= max_seqlen_k) { window_size_left = -1; }
     if (window_size_right >= max_seqlen_k) { window_size_right = -1; }
 
-    CHECK_SHAPE(q, total_q, num_heads, head_size);
+    if (q_zero_copy) {
+        CHECK_SHAPE(q, batch_size, max_seqlen_q, num_heads, head_size);
+    } else {
+        CHECK_SHAPE(q, total_q, num_heads, head_size);
+    }
     if (!paged_KV) {
         const int total_k = k.size(0);
         CHECK_SHAPE(k, total_k, num_heads_k, head_size);
@@ -685,6 +699,8 @@ mha_varlen_fwd(Tensor q,  // total_q x num_heads x head_size, total_q := \sum_{i
     }
 
     Tensor out;
+    Tensor out_orig;
+    bool out_zero_copy = false;
     if (out_.has_value()) {
         out = out_.value();
         STD_TORCH_CHECK(out.scalar_type() == q_dtype, "Output must have the same dtype as inputs");
@@ -692,13 +708,27 @@ mha_varlen_fwd(Tensor q,  // total_q x num_heads x head_size, total_q := \sum_{i
         STD_TORCH_CHECK(out.stride(-1) == 1, "Output tensor must have contiguous last dimension");
         CHECK_SHAPE(out, sizes[0], sizes[1], head_size);
         if (seqlenq_ngroups_swapped) {
-            // NOTE(woosuk): We create a temporary buffer and copy the result to the `out_` tensor eventually.
-            // This is because we reshaped the `q` tensor for the splik-KV optimization, and the `out_` tensor
-            // has the same shape as the original `q` tensor, not the reshaped one.
-            out = torch::stable::empty_like(q);
+            if (q_zero_copy && out.size(0) == batch_size && out.stride(1) == head_size && out.stride(0) >= sizes[1] * head_size && out.stride(0) % 8 == 0 && reinterpret_cast<uintptr_t>(out.data_ptr()) % 16 == 0) {
+                out_orig = out;
+                out = torch::stable::transpose(torch::stable::view(out_orig, {batch_size, num_heads_k, ngroups, head_size}), 1, 2);
+                out_zero_copy = true;
+            } else {
+                // NOTE(woosuk): We create a temporary buffer and copy the result to the `out_` tensor eventually.
+                // This is because we reshaped the `q` tensor for the splik-KV optimization, and the `out_` tensor
+                // has the same shape as the original `q` tensor, not the reshaped one.
+                out = q_zero_copy
+                    ? torch::stable::new_empty(q, {batch_size, max_seqlen_q, num_heads_k, head_size})
+                    : torch::stable::empty_like(q);
+            }
         }
     } else {
-        out = torch::stable::empty_like(q);
+        if (q_zero_copy) {
+            out_orig = torch::stable::new_empty(q, {sizes[0], sizes[1], head_size});
+            out = torch::stable::transpose(torch::stable::view(out_orig, {batch_size, num_heads_k, ngroups, head_size}), 1, 2);
+            out_zero_copy = true;
+        } else {
+            out = torch::stable::empty_like(q);
+        }
     }
 
     auto round_multiple = [](int x, int m) { return (x + m - 1) / m * m; };
@@ -804,17 +834,21 @@ mha_varlen_fwd(Tensor q,  // total_q x num_heads x head_size, total_q := \sum_{i
     }
 
     if (seqlenq_ngroups_swapped) {
-        int64_t size_before[] = {batch_size, max_seqlen_q, num_heads_k, head_size};
-        int64_t size_after[] = {batch_size, num_heads_k * max_seqlen_q, head_size};
-        out = torch::stable::transpose(torch::stable::reshape(out, {size_before[0], size_before[1], size_before[2], size_before[3]}), 1, 2);
-        if (out_.has_value()) {
-            // NOTE(woosuk): In this case, we should avoid `out.reshape(size_after)` because it causes
-            // a redundant clone operation. Instead, we directly copy the result to the `out_` tensor.
-            Tensor out_view = torch::stable::view(out_.value(), {batch_size, num_heads_k, max_seqlen_q, head_size});
-            torch::stable::copy_(out_view, out);
-            out = out_.value();
+        if (out_zero_copy) {
+            out = out_orig;
         } else {
-            out = torch::stable::reshape(out, {size_after[0], size_after[1], size_after[2]});
+            int64_t size_before[] = {batch_size, max_seqlen_q, num_heads_k, head_size};
+            int64_t size_after[] = {batch_size, num_heads_k * max_seqlen_q, head_size};
+            out = torch::stable::transpose(torch::stable::reshape(out, {size_before[0], size_before[1], size_before[2], size_before[3]}), 1, 2);
+            if (out_.has_value()) {
+                // NOTE(woosuk): In this case, we should avoid `out.reshape(size_after)` because it causes
+                // a redundant clone operation. Instead, we directly copy the result to the `out_` tensor.
+                Tensor out_view = torch::stable::view(out_.value(), {batch_size, num_heads_k, max_seqlen_q, head_size});
+                torch::stable::copy_(out_view, out);
+                out = out_.value();
+            } else {
+                out = torch::stable::reshape(out, {size_after[0], size_after[1], size_after[2]});
+            }
         }
         // NOTE(woosuk): The two lines are not needed because out_padded and q_padded are not used.
         // out_padded = out_padded.reshape(size_before).transpose(1, 2).reshape(size_after);

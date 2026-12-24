@@ -47,6 +47,7 @@ def _ref_paged_attn(
     "out_mode",
     ["none", "aligned", "padded", "unaligned_stride", "unaligned_ptr"],
 )
+@pytest.mark.parametrize("seqlen_k", [128, 2048])
 @torch.inference_mode()
 def test_varlen_seqlenq_ngroups_swapped_zero_copy_and_fallbacks(
     dtype: torch.dtype,
@@ -54,6 +55,7 @@ def test_varlen_seqlenq_ngroups_swapped_zero_copy_and_fallbacks(
     head_size: int,
     q_mode: str,
     out_mode: str,
+    seqlen_k: int,
 ) -> None:
     if 2 not in VERSIONS:
         pytest.skip("FA2 is not supported on this device")
@@ -62,9 +64,8 @@ def test_varlen_seqlenq_ngroups_swapped_zero_copy_and_fallbacks(
 
     batch_size = 8
     num_q, num_k = num_heads
-    seqlen_k = 128
     block_size = 16
-    num_blocks = 128
+    num_blocks = 1024
     scale = head_size**-0.5
 
     if q_mode == "packed":

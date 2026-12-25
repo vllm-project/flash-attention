@@ -823,13 +823,12 @@ mha_varlen_fwd(Tensor q,  // total_q x num_heads x head_size, total_q := \sum_{i
         int64_t lse_size_after[] = {num_heads * max_seqlen_q, batch_size};
 
 
-        if (params.num_splits > 1){
-            // When KV-split is enabled (num_splits > 1), LSE is first computed partially through lse_accum tensors. Then, an additional kernel, combine_attn_seqk_parallel, reduces these partials into the final LSE.
-            // This kernel produces LSE in a [seqlen_q, h, b] layout which can be directly used as it is already in the canonical form.
+        if (params.num_splits > 1 || !paged_KV){
+            // The split-KV combine kernel and the non-paged forward kernel both write LSE in the canonical [h, seqlen_q, b] layout.
             softmax_lse = torch::stable::reshape(softmax_lse, {lse_size_after[0], lse_size_after[1]});
         }else{
-            // The standard forward kernel produces LSE in a [b, h, seqlen_q] layout.
-            // It must be transposed to the canonical [seqlen_q, h, b] layout.
+            // The paged kernel without splits writes LSE in a [h, b, seqlen_q] layout.
+            // It must be transposed to the canonical [h, seqlen_q, b] layout.
             softmax_lse = torch::stable::reshape(torch::stable::transpose(torch::stable::reshape(softmax_lse, {lse_size_before[0], lse_size_before[1], lse_size_before[2]}), 1, 2), {lse_size_after[0], lse_size_after[1]});
         }
 

@@ -377,6 +377,56 @@ def test_varlen_with_paged_kv(
     torch.testing.assert_close(output, ref_output, atol=2e-2, rtol=1e-2), \
         f"{torch.max(torch.abs(output - ref_output))}"
 
+@pytest.mark.parametrize("num_heads", [(8, 1), (8, 2), (8, 8)])
+@pytest.mark.parametrize("kv_lens", [[17], [1, 7, 33, 128, 5, 64]])
+@pytest.mark.parametrize("dtype", DTYPES)
+@pytest.mark.parametrize("fa_version", VERSIONS)
+@torch.inference_mode()
+def test_varlen_decode_softmax_lse(
+        num_heads: Tuple[int, int],
+        kv_lens: List[int],
+        dtype: torch.dtype,
+        fa_version: int,
+) -> None:
+    torch.set_default_device("cuda")
+    torch.cuda.manual_seed_all(0)
+    num_query_heads, num_kv_heads = num_heads
+    num_seqs = len(kv_lens)
+    head_size = 128
+    scale = head_size**-0.5
+
+    query = torch.randn(num_seqs, num_query_heads, head_size, dtype=dtype)
+    key = torch.randn(sum(kv_lens), num_kv_heads, head_size, dtype=dtype)
+    value = torch.randn_like(key)
+    cu_query_lens = torch.arange(num_seqs + 1, dtype=torch.int32)
+    cu_kv_lens = torch.tensor([0] + kv_lens,
+                              dtype=torch.int32).cumsum(dim=0,
+                                                        dtype=torch.int32)
+
+    _, lse = flash_attn_varlen_func(
+        q=query,
+        k=key,
+        v=value,
+        cu_seqlens_q=cu_query_lens,
+        max_seqlen_q=1,
+        cu_seqlens_k=cu_kv_lens,
+        max_seqlen_k=max(kv_lens),
+        softmax_scale=scale,
+        causal=True,
+        return_softmax_lse=True,
+        fa_version=fa_version,
+    )
+
+    ref_lse = torch.empty(num_query_heads, num_seqs, dtype=torch.float32)
+    starts = cu_kv_lens[:-1].tolist()
+    ends = cu_kv_lens[1:].tolist()
+    for i, (start, end) in enumerate(zip(starts, ends)):
+        k = key[start:end].float().repeat_interleave(
+            num_query_heads // num_kv_heads, dim=1)
+        scores = torch.einsum("hd,khd->hk", query[i].float(), k) * scale
+        ref_lse[:, i] = torch.logsumexp(scores, dim=-1)
+    torch.testing.assert_close(lse, ref_lse, atol=1e-3, rtol=1e-3)
+
 @pytest.mark.parametrize("batch_size", [1, 2])
 @pytest.mark.parametrize("seq_lens", [(1, 1), (1, 1024), (1, 2048), (1023, 2049), (1023, 1023), (32, 32), (65, 65), (129, 129)])
 @pytest.mark.parametrize("num_heads", [1, 2, 4])

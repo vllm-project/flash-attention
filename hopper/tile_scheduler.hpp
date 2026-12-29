@@ -440,7 +440,7 @@ public:
         get_block_coord(Params const& params) const {
             auto get_actual_batch = [&](int virtual_batch) {
                 if constexpr(Prepared && Sort) {
-                    return params.varlen_batch_idx_ptr[virtual_batch];
+                    return params.varlen_batch_idx_ptr ? params.varlen_batch_idx_ptr[virtual_batch] : virtual_batch;
                 } else {
                     return virtual_batch;
                 }

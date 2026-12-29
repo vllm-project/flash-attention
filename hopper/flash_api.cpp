@@ -635,6 +635,7 @@ mha_fwd_get_scheduler_metadata(
     params.seqused_k = seqused_k.mutable_data_ptr<int>();
     params.leftpad_k = leftpad_k_.has_value() ? leftpad_k_.value().mutable_data_ptr<int>() : nullptr;
     params.knew_ptr = params.seqlen_knew > 0 ? reinterpret_cast<int*>(1) : nullptr;
+    bool const windowed = window_size_left >= 0 || window_size_right >= 0;
     if (window_size_left >= max_seqlen_k - 1) { window_size_left = -1; }
     if (window_size_right >= max_seqlen_q - 1) { window_size_right = -1; }
     // causal=true is the same as causal=false in this case
@@ -685,8 +686,7 @@ mha_fwd_get_scheduler_metadata(
     Tensor tile_count_semaphore;  // Contains the semaphore and optionally num_splits_dynamic
     bool const scheduler_needs_semaphore = params.arch >= 90 || params.num_splits > 1;
     auto round_multiple = [](int x, int m) { return (x + m - 1) / m * m; };
-    // params.varlen_sort_batches = !params.is_local; // Use this value for Sort in scheduler template
-    params.varlen_sort_batches = false;
+    params.varlen_sort_batches = !windowed;
     params.head_swizzle = params.is_causal || params.is_local; // Use this value for LPT in scheduler template
     if (scheduler_needs_semaphore || use_prepare_varlen) {   
         int b_rounded = round_multiple(params.b, 4); // for 16 byte alignment of pointers 
@@ -862,6 +862,7 @@ mha_fwd(Tensor &q,   // (b, s_q, h, d) or (total_q, h, d) if there is cu_seqlens
 
     // This needs to go before kBlockM & kBlockN since we rely on the correct window_size and is_causal to set kBlockM
     // TODO: check this
+    bool const windowed = window_size_left >= 0 || window_size_right >= 0;
     if (window_size_left >= seqlen_k - 1) { window_size_left = -1; }
     if (window_size_right >= seqlen_q - 1) { window_size_right = -1; }
     // causal=true is the same as causal=false in this case
@@ -1075,8 +1076,7 @@ mha_fwd(Tensor &q,   // (b, s_q, h, d) or (total_q, h, d) if there is cu_seqlens
     bool const scheduler_needs_semaphore = params.arch >= 90
         ? (((params.is_causal || params.is_local) && (params.num_splits == 1)) || is_varlen)
         : ((params.is_causal && !is_varlen) || (is_varlen && params.num_splits > 1));
-    // params.varlen_sort_batches = !params.is_local; // Use this value for Sort in scheduler template
-    params.varlen_sort_batches = false;
+    params.varlen_sort_batches = !windowed;
     params.head_swizzle = params.is_causal || params.is_local; // Use this value for LPT in scheduler template
     if (scheduler_needs_semaphore || use_prepare_varlen) {
         int b_rounded = round_multiple(params.b, 4); // for 16 byte alignment of pointers

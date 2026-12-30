@@ -9,7 +9,8 @@
 // Return {kBlockM, kBlockN, MmaPV_is_RS, IntraWGOverlap}
 constexpr std::tuple<int, int, bool, bool> tile_size_fwd_sm90(
         int headdim, int headdim_v, bool is_causal, bool is_local, int element_size=2,
-        bool v_colmajor=false, bool paged_kv_non_TMA=false, bool softcap=false, bool use_one_mma_wg=false) {
+        bool v_colmajor=false, bool paged_kv_non_TMA=false, bool softcap=false, bool use_one_mma_wg=false,
+        bool batch_invariant=false) {
     if (element_size == 2) {
         if (headdim <= 64) {
             // return {same_hdim ? 192 : 64, same_hdim ? 128 : 64, same_hdim, same_hdim};
@@ -21,7 +22,9 @@ constexpr std::tuple<int, int, bool, bool> tile_size_fwd_sm90(
                 return {128, 96, true, false};
             } else {
                 if (use_one_mma_wg) {
-                    return {64, 192, true, true};
+                    // Batch invariant: the causal kBlockN of the two-warpgroup tile below, so a causal row
+                    // gets the same bits whichever kernel the batch's max_seqlen_q selects.
+                    return {64, batch_invariant && is_causal ? 128 : 192, true, true};
                 } else {
                     // Switch to tile size 192 x 192 for now
                     // bool const use_blockN_128 = is_causal || is_local;
@@ -91,6 +94,16 @@ constexpr std::tuple<int, int, bool, bool> tile_size_fwd_sm90(
         }
     }
 }
+
+// batch_invariant: a causal row must see the same key blocks (and MMA setup) in the one-MMA-warpgroup and the
+// two-warpgroup kernel, whichever the batch's max_seqlen_q selects.
+constexpr bool same_tile_n(std::tuple<int, int, bool, bool> a, std::tuple<int, int, bool, bool> b) {
+    return std::get<1>(a) == std::get<1>(b) && std::get<2>(a) == std::get<2>(b) && std::get<3>(a) == std::get<3>(b);
+}
+static_assert(same_tile_n(tile_size_fwd_sm90(64, 64, true, false, 2, false, false, false, true, true),
+                          tile_size_fwd_sm90(64, 64, true, false, 2, false, false, false, false, true)));
+static_assert(same_tile_n(tile_size_fwd_sm90(128, 128, true, false, 2, false, false, false, true, true),
+                          tile_size_fwd_sm90(128, 128, true, false, 2, false, false, false, false, true)));
 
 // Return {kBlockM, kBlockN, kNWarps, kStages, Q_in_regs}
 constexpr std::tuple<int, int, int, int, bool> tile_size_fwd_sm8x(

@@ -423,6 +423,7 @@ struct CollectiveMainloopFwdSm90 {
         int const cp_world_size = 1;
         int const cp_rank = 0;
         int const* const cp_tot_seqused_k = nullptr;
+        int const split_size_blocks = 0;
     };
 
     // Device side kernel params
@@ -483,6 +484,7 @@ struct CollectiveMainloopFwdSm90 {
         int cp_world_size = 1;
         int cp_rank = 0;
         int const* const cp_tot_seqused_k = nullptr;
+        int const split_size_blocks = 0;
     };
 
     static Params
@@ -621,7 +623,8 @@ struct CollectiveMainloopFwdSm90 {
                 args.cu_seqlens_q, args.cu_seqlens_k, args.cu_seqlens_k_new,
                 args.seqused_q, args.seqused_k, args.leftpad_k, args.seqlens_rotary,
                 args.ptr_S_aux,
-                args.cp_world_size, args.cp_rank, args.cp_tot_seqused_k};
+                args.cp_world_size, args.cp_rank, args.cp_tot_seqused_k,
+                args.split_size_blocks};
     }
 
     /// Issue Tma Descriptor Prefetch -- ideally from a single thread for best performance
@@ -674,7 +677,8 @@ struct CollectiveMainloopFwdSm90 {
         // seqlen_k -> seqlen_k - n_offset
         auto [n_block_min, n_block_max, n_offset] = BlockMN_t::get_n_block_min_max(
             seqlen_info, m_block, bidb, split_idx, params.num_splits,
-            params.window_size_left, params.window_size_right, params.qhead_per_khead_divmod);
+            params.window_size_left, params.window_size_right, params.qhead_per_khead_divmod,
+            params.split_size_blocks);
         // It's possible to have n_block_max <= n_block_min. Loading K can cause illegal memory access.
         if constexpr (Is_causal || Is_local || Varlen || Split) {
             if (n_block_max <= n_block_min) {
@@ -1069,7 +1073,8 @@ struct CollectiveMainloopFwdSm90 {
         int const bidh_kv = !PackGQA ? params.qhead_per_khead_divmod.divide(bidh) : bidh;
         auto [n_block_min, n_block_max, n_offset] = BlockMN_t::get_n_block_min_max(
             seqlen_info, m_block, bidb, split_idx, params.num_splits,
-            params.window_size_left, params.window_size_right, params.qhead_per_khead_divmod);
+            params.window_size_left, params.window_size_right, params.qhead_per_khead_divmod,
+            params.split_size_blocks);
         // It's possible to have n_block_max <= n_block_min. We don't want to load Q or change any barrier
         if constexpr (Is_causal || Is_local || Varlen || Split) {
             if (n_block_max <= n_block_min) { return false; }
@@ -1345,9 +1350,6 @@ struct CollectiveMainloopFwdSm90 {
                 if constexpr (!MmaPV_is_RS) { arrive_on_P_write_barrier(); }
             };
 
-            // Local attention offsets K by n_offset (see BlockMN::get_n_block_min_max), so its block
-            // bounds must use the shifted seqlen_k, as BlockMN does; CP does not apply to local.
-            int const tot_seqlen_k = Is_local ? seqlen_k : seqlen_info.tot_seqlen_k;
             if constexpr (Is_causal || Is_local) { // Separate iterations with causal or local masking
                 auto mask_fn = [&](auto& tSrS, int n_block) { mask.template apply<false /*Seqlenk_mask*/, Is_causal, Is_local>(tSrS, m_block, n_block); };
                 int const m_idx_min = !PackGQA ? m_block * kBlockM : params.qhead_per_khead_divmod.divide(m_block * kBlockM);
@@ -1356,7 +1358,7 @@ struct CollectiveMainloopFwdSm90 {
                 // cp_world_size is guaranteed to be greater than 0
                 int const n_block_min_causal_local_mask =
                     std::max(n_block_min,
-                             (m_idx_min + tot_seqlen_k - seqlen_q + params.window_size_right) /
+                             (m_idx_min + seqlen_info.tot_seqlen_k - seqlen_q + params.window_size_right) /
                              seqlen_info.cp_world_size /
                              kBlockN);
                 #pragma unroll 1
@@ -1373,7 +1375,7 @@ struct CollectiveMainloopFwdSm90 {
                 ? n_block_min
                 : std::max(n_block_min,
                            cute::ceil_div(
-                           cute::ceil_div(m_idx_max + tot_seqlen_k - seqlen_q - params.window_size_left - seqlen_info.cp_rank,
+                           cute::ceil_div(m_idx_max + seqlen_info.tot_seqlen_k - seqlen_q - params.window_size_left - seqlen_info.cp_rank,
                                           seqlen_info.cp_world_size),
                            kBlockN));
             auto no_mask_fn = [](auto& tSrS, int n_block) { };
@@ -1536,7 +1538,8 @@ struct CollectiveMainloopFwdSm90 {
         int const split_idx = get<3>(block_coord);
         auto [n_block_min, n_block_max, n_offset] = BlockMN_t::get_n_block_min_max(
             seqlen_info, m_block, bidb, split_idx, params.num_splits,
-            params.window_size_left, params.window_size_right, params.qhead_per_khead_divmod);
+            params.window_size_left, params.window_size_right, params.qhead_per_khead_divmod,
+            params.split_size_blocks);
         // It's possible to have n_block_max <= n_block_min. We don't want to load Q or change any barrier
         if constexpr (Is_causal || Is_local || Varlen || Split) {
             if (n_block_max <= n_block_min) { return false; }
@@ -1622,7 +1625,8 @@ struct CollectiveMainloopFwdSm90 {
         auto [m_block, bidh, bidb, split_idx] = block_coord;
         auto [n_block_new_min, n_block_new_max] = BlockMN_t::get_n_block_k_new_min_max(
             seqlen_info, m_block, bidb, split_idx, params.num_splits,
-            params.window_size_left, params.window_size_right, params.qhead_per_khead_divmod);
+            params.window_size_left, params.window_size_right, params.qhead_per_khead_divmod,
+            params.split_size_blocks);
 
         if (n_block_new_max <= n_block_new_min) { return false; }
 
@@ -1735,7 +1739,8 @@ struct CollectiveMainloopFwdSm90 {
         auto [m_block, bidh, bidb, split_idx] = block_coord;
         auto [n_block_new_min, n_block_new_max] = BlockMN_t::get_n_block_k_new_min_max(
             seqlen_info, m_block, bidb, split_idx, params.num_splits,
-            params.window_size_left, params.window_size_right, params.qhead_per_khead_divmod);
+            params.window_size_left, params.window_size_right, params.qhead_per_khead_divmod,
+            params.split_size_blocks);
         if (n_block_new_max <= n_block_new_min) { return false; }
 
         // as_position_independent_swizzle_tensor makes address calculation easier

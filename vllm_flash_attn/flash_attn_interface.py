@@ -107,6 +107,8 @@ def get_scheduler_metadata(
     num_splits=0,    # Can be tuned for speed
     pack_gqa=None,   # Can be tuned for speed
     sm_margin=0,     # Can be tuned if some SMs are used for communication
+    batch_invariant=False,
+    fixed_split_size=0,
 ):
     cache_seqlens = maybe_contiguous(cache_seqlens)
     if headdim_v is None:
@@ -128,6 +130,8 @@ def get_scheduler_metadata(
         num_splits,
         pack_gqa,
         sm_margin,
+        batch_invariant,
+        fixed_split_size,
     )
 
     return scheduler_metadata
@@ -166,6 +170,9 @@ def flash_attn_varlen_func(
     cp_world_size=1,
     cp_rank=0,
     cp_tot_seqused_k=None,
+    batch_invariant=False,
+    split_workspace=None,
+    fixed_split_size=0,
 ):
     """dropout_p should be set to 0.0 during evaluation
     Supports multi-query and grouped-query attention (MQA/GQA) by passing in K, V with fewer heads
@@ -250,6 +257,10 @@ def flash_attn_varlen_func(
             raise NotImplementedError("FA2 does not support s_aux")
         if num_splits > 1:
             raise NotImplementedError("FA2 does not support num_splits > 1")
+        if batch_invariant:
+            raise NotImplementedError("FA2 does not support batch_invariant")
+        if split_workspace is not None or fixed_split_size > 0:
+            raise NotImplementedError("FA2 does not support fixed-stride split workspace")
         out, softmax_lse = torch.ops._vllm_fa2_C.varlen_fwd(
             q, k, v,
             out,
@@ -304,6 +315,9 @@ def flash_attn_varlen_func(
             cp_world_size,
             cp_rank,
             cp_tot_seqused_k,
+            batch_invariant,
+            *(split_workspace or (None, None)),
+            fixed_split_size,
         )
     else:
         raise ValueError(f"Unsupported FA version: {fa_version}")
